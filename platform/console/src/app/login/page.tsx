@@ -5,10 +5,12 @@
 import type { Metadata } from "next";
 import { redirect } from "next/navigation";
 import { getSessionToken } from "@/lib/session";
+import { PUBLIC_ICONS } from "@/lib/public-metadata";
 import { LoginForm } from "./login-form";
 
 export const metadata: Metadata = {
   title: "Sign in — Trust Agent Admin Console",
+  icons: PUBLIC_ICONS,
 };
 
 export default async function LoginPage({
