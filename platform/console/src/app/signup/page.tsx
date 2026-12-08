@@ -10,10 +10,12 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { redirect } from "next/navigation";
 import { getSessionToken } from "@/lib/session";
+import { PUBLIC_ICONS } from "@/lib/public-metadata";
 import { SignupForm } from "./signup-form";
 
 export const metadata: Metadata = {
   title: "Create your organization — Trust Agent Admin Console",
+  icons: PUBLIC_ICONS,
 };
 
 export default async function SignupPage() {

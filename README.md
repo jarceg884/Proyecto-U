@@ -157,7 +157,7 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:3100/login     # 200
 | `api` | 8000 | Control plane FastAPI (healthz en `/healthz`) |
 | `jobs-worker` / `spend-worker` / `attestation-worker` | — | Cola de jobs, ingest de spend + corte de presupuesto, detección de agentes sin attestation |
 | `litellm-double` | 39989 | **Doble de tests** de la Admin API de LiteLLM (solo dev — ver §Topologías) |
-| `console` | 3100 | Admin Console Next.js (el panel del cliente) |
+| `console` | 3100 | Admin Console Next.js (el panel del cliente; landing pública en `/` y documentación en `/docs`) |
 | `provider-console` | 3200 | Provider Console Next.js (tu panel de operador) |
 | `litellm` + `litellm-db` | 4000 / 55433 | **Perfil `litellm`** (producción): proxy LiteLLM real + su PostgreSQL dedicado |
 

@@ -14,12 +14,13 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import Link from "next/link";
 import { IconAlert, IconCheck, IconClose, IconCopy } from "./icons";
 
 // --- Button ------------------------------------------------------------------
 
 type ButtonVariant = "primary" | "secondary" | "ghost" | "danger";
-type ButtonSize = "sm" | "md";
+type ButtonSize = "sm" | "md" | "lg";
 
 const BUTTON_VARIANTS: Record<ButtonVariant, string> = {
   // Pulido v2 (t_3cf085b9): el primario gana profundidad (sombra sutil +
@@ -41,6 +42,8 @@ const BUTTON_VARIANTS: Record<ButtonVariant, string> = {
 const BUTTON_SIZES: Record<ButtonSize, string> = {
   sm: "px-2.5 py-1.5 text-xs gap-1.5",
   md: "px-3.5 py-2 text-sm gap-2",
+  // Spec 046: CTAs de la landing y los docs — 44 px de alto (objetivo táctil).
+  lg: "px-5 py-3 text-sm gap-2",
 };
 
 export function Button({
@@ -69,6 +72,33 @@ export function Button({
       ) : null}
       {children}
     </button>
+  );
+}
+
+// --- LinkButton ------------------------------------------------------------------
+// Spec 046: un CTA que navega se ve igual que uno que actúa — mismas variantes
+// y tamaños que Button, sobre next/link (landing, docs y accesos al login).
+
+export function LinkButton({
+  href,
+  variant = "secondary",
+  size = "md",
+  children,
+  className = "",
+  ...props
+}: Omit<React.ComponentProps<typeof Link>, "className"> & {
+  variant?: ButtonVariant;
+  size?: ButtonSize;
+  className?: string;
+}) {
+  return (
+    <Link
+      href={href}
+      {...props}
+      className={`inline-flex items-center justify-center whitespace-nowrap rounded-lg font-medium transition-all duration-150 ease-out active:scale-[0.98] ${BUTTON_VARIANTS[variant]} ${BUTTON_SIZES[size]} ${className}`}
+    >
+      {children}
+    </Link>
   );
 }
 
