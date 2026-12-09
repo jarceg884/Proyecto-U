@@ -10,7 +10,7 @@ import { useMemo, useState } from "react";
 import { useApi } from "@/hooks/use-api";
 import { downloadBlob } from "@/lib/api-client";
 import type { AuditQueryResult, WhoAmI } from "@/lib/types";
-import { dateTime, shortId, usd } from "@/lib/format";
+import { dateTime, shortId, credits } from "@/lib/format";
 import {
   Badge,
   Button,
@@ -389,7 +389,7 @@ export function AuditPage() {
                       <span className="text-faint">—</span>
                     )}
                   </Td>
-                  <Td className="text-xs">{e.cost_cents != null ? usd(e.cost_cents) : "—"}</Td>
+                  <Td className="text-xs">{e.cost_credits != null ? credits(e.cost_credits) : "—"}</Td>
                   <Td>
                     {e.actor_id ? (
                       <Button

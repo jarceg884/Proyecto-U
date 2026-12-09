@@ -60,8 +60,8 @@ export const DOC_GROUPS: DocGroup[] = [
         href: "/docs/models-and-budgets",
         title: { en: "Models and budgets", es: "Modelos y presupuestos" },
         description: {
-          en: "Approved models, model keys and spending limits.",
-          es: "Modelos aprobados, claves de modelo y límites de gasto.",
+          en: "Approved models, model keys, AI Credits and budgets.",
+          es: "Modelos aprobados, claves de modelo, AI Credits y presupuestos.",
         },
       },
     ],

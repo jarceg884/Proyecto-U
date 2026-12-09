@@ -74,7 +74,7 @@ function En() {
             body: (
               <>
                 In <B>Budgets</B>, set the organization budget and, under it, department and
-                personal limits — daily, weekly or monthly, in USD.
+                personal limits — daily, weekly or monthly, in AI Credits.
               </>
             ),
           },
@@ -200,7 +200,7 @@ function Es() {
             body: (
               <>
                 En <B>Budgets</B>, fija el presupuesto de la organización y, debajo, los límites
-                por departamento y por persona: diarios, semanales o mensuales, en USD.
+                por departamento y por persona: diarios, semanales o mensuales, en AI Credits.
               </>
             ),
           },

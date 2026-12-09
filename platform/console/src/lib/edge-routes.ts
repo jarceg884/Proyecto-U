@@ -63,6 +63,24 @@ export function isLlmRoute(method: string, subpath: string): boolean {
   return LLM_API.some(([allowed, pattern]) => allowed === method && pattern.test(subpath));
 }
 
+/**
+ * Control-plane routes only the model gateway reads (spec 047, D-047-03). The cost map is
+ * the provider's base price in USD per token: the console's API proxy must never serve it
+ * to a browser, signed in or not.
+ */
+const GATEWAY_INTERNAL_API = [/^\/api\/models\/cost-map\/?$/];
+
+export function isGatewayInternalApiPath(pathname: string): boolean {
+  let decoded = pathname;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch {
+    // Keep the raw path: a malformed escape can't match a real route anyway.
+  }
+  const normalized = decoded.replace(/\/{2,}/g, "/").toLowerCase();
+  return GATEWAY_INTERNAL_API.some((pattern) => pattern.test(normalized));
+}
+
 /** Request headers relayed upstream per surface; everything else (cookies first) is dropped. */
 export const DOWNLOAD_REQUEST_HEADERS = [
   "accept",

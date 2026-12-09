@@ -30,6 +30,7 @@ from decimal import Decimal
 from sqlalchemy import text
 from sqlalchemy.engine import Connection
 
+from .. import credits
 from ..errors import validation_failed
 from .budgets import _cents_out, today
 
@@ -280,6 +281,17 @@ def requests_page(
 
 # --- REQ-USG-003 — export CSV -----------------------------------------------------
 
+# Columns per level (spec 047: AI Credits of the billed amount, no USD). The
+# header is written even for an empty window, so an export always says what
+# it would contain.
+EXPORT_COLUMNS = {
+    "users": ("user_id", "email", "display_name", "department", "requests",
+              "tokens_in", "tokens_out", "credits", "models"),
+    "requests": ("request_id", "occurred_at", "email", "display_name",
+                 "department_id", "model_name", "mode", "tokens_in",
+                 "tokens_out", "credits"),
+}
+
 def export_rows(
     conn: Connection, *, scope_depts: list[str] | None, window: dict,
     level: str = "users", user_id: str | None = None,
@@ -300,8 +312,9 @@ def export_rows(
                 "requests": u["requests"],
                 "tokens_in": u["tokens_in"],
                 "tokens_out": u["tokens_out"],
-                "cost_base_usd": _usd(u["cost_base_cents"]),
-                "cost_billed_usd": _usd(u["cost_billed_cents"]),
+                # Spec 047 (D-047-05): the organization's CSV is in AI
+                # Credits of the billed amount — no USD, no provider base cost.
+                "credits": _credits_text(u["cost_billed_cents"], 2),
                 "models": "; ".join(
                     f"{m['model_name']}({m['mode']}):{m['requests']}"
                     for m in u["models"]
@@ -326,8 +339,7 @@ def export_rows(
                 "mode": r["mode"],
                 "tokens_in": r["tokens_in"],
                 "tokens_out": r["tokens_out"],
-                "cost_base_usd": _usd_precise(r["cost_base_cents"]),
-                "cost_billed_usd": _usd_precise(r["cost_billed_cents"]),
+                "credits": _credits_text(r["cost_billed_cents"], 4),
             }
             for r in page["requests"][:EXPORT_ROW_CAP]
         ]
@@ -336,31 +348,28 @@ def export_rows(
     )
 
 
-def _usd(cents: Decimal | int | float) -> str:
-    """Centavos → USD con 2 decimales, punto decimal, sin símbolo.
+def _credits_text(cents: Decimal | int | float, places: int) -> str:
+    """Billed USD cents → AI Credits as CSV text (spec 047), point decimal.
 
-    Acepta Decimal (milli-centavo, D-GOV-17): la suma agregada de muchas
-    llamadas sub-centavo produce centavos completos visibles.
+    Per-request rows keep 4 decimals (D-GOV-17): a small real MaaS call
+    costs a fraction of a credit and 2 decimals would read 0.00 — the same
+    invisible spend of gap B-2. Aggregates use 2.
     """
-    return f"{cents / 100:.2f}"
+    value = credits.credits_from_cents(cents) or 0.0
+    return f"{value:.{places}f}"
 
 
-def _usd_precise(cents: Decimal | int | float) -> str:
-    """USD con 5 decimales para filas POR REQUEST (D-GOV-17): una llamada
-    real chica de MaaS cuesta fracciones de centavo ($0.000045) y con 2
-    decimales se vería $0.00 — el mismo gasto invisible del gap B-2."""
-    return f"{cents / 100:.5f}"
-
-
-def rows_to_csv(rows: list[dict]) -> str:
-    """CSV RFC-4180 simple: cabecera = claves de la primera fila."""
-    if not rows:
+def rows_to_csv(rows: list[dict], columns: tuple[str, ...] | None = None) -> str:
+    """CSV RFC-4180 simple: cabecera = ``columns`` (o las claves de la primera
+    fila); sin filas y sin columnas conocidas, vacío."""
+    fieldnames = list(columns) if columns else (list(rows[0].keys()) if rows else [])
+    if not fieldnames:
         return ""
     import csv
     import io
 
     buffer = io.StringIO()
-    writer = csv.DictWriter(buffer, fieldnames=list(rows[0].keys()),
+    writer = csv.DictWriter(buffer, fieldnames=fieldnames,
                             lineterminator="\n")
     writer.writeheader()
     writer.writerows(rows)

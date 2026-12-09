@@ -24,7 +24,7 @@ import type {
   ModelAccessPolicy,
   TestConnectionResult,
 } from "@/lib/types";
-import { usdPerMillion } from "@/lib/format";
+import { creditsNumber } from "@/lib/format";
 import {
   Badge,
   Button,
@@ -158,9 +158,9 @@ function ModelGroupTable({
             <Th>Model</Th>
             <Th>Provider</Th>
             <Th>Context</Th>
-            <Th>Input price</Th>
-            <Th>Output price</Th>
-            <Th>Cache hit</Th>
+            <Th>Input (credits / M)</Th>
+            <Th>Output (credits / M)</Th>
+            <Th>Cache hit (credits / M)</Th>
             <Th>Approvals</Th>
             <Th className="w-44" />
           </tr>
@@ -183,9 +183,9 @@ function ModelGroupTable({
                   {formatTokens(m.context_tokens)}
                 </span>
               </Td>
-              <Td className="text-xs">{usdPerMillion(m.input_price_cents_per_m)}</Td>
-              <Td className="text-xs">{usdPerMillion(m.output_price_cents_per_m)}</Td>
-              <Td className="text-xs">{usdPerMillion(m.cache_read_price_cents_per_m)}</Td>
+              <Td className="text-xs">{creditsNumber(m.input_price_credits_per_m)}</Td>
+              <Td className="text-xs">{creditsNumber(m.output_price_credits_per_m)}</Td>
+              <Td className="text-xs">{creditsNumber(m.cache_read_price_credits_per_m)}</Td>
               <Td>
                 <ApprovalBadges row={m} />
               </Td>
@@ -399,8 +399,8 @@ export function ModelsPage() {
         title="Model catalog & approvals"
         description={
           (overview.data?.byok_allowed ?? true)
-            ? "Every connected API contributes its models (central MaaS + your BYOK connections). Only approved models can be used. Pricing in USD per million tokens. Approvals cascade: org → department → user."
-            : "Models from the platform providers enabled for your organization. Only approved models can be used. Pricing in USD per million tokens. Approvals cascade: org → department → user."
+            ? "Every connected API contributes its models (central MaaS + your BYOK connections). Only approved models can be used. Prices in AI Credits per million tokens. Approvals cascade: org → department → user."
+            : "Models from the platform providers enabled for your organization. Only approved models can be used. Prices in AI Credits per million tokens. Approvals cascade: org → department → user."
         }
         actions={
           <div className="flex items-center gap-2">

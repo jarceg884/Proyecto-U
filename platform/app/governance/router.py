@@ -1,9 +1,10 @@
 """Governance endpoints: budgets, policies, shared agents (spec 005)."""
 from fastapi import APIRouter, Depends, Query, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import text
 from sqlalchemy.engine import Connection
 
+from .. import credits
 from ..audit import service as audit
 from ..auth.rbac import dept_scope
 from ..auth.service import Principal, get_principal, get_tx, require_mfa
@@ -20,12 +21,20 @@ router = APIRouter(prefix="/api", dependencies=[Depends(require_mfa)])
 # --- Budgets (REQ-GOV-001…004, 012) ---------------------------------------------
 
 class BudgetBody(BaseModel):
-    amount_cents: int
+    # Spec 047 (D-047-04): an organization sets budgets in whole AI Credits;
+    # USD never comes from (or goes to) a tenant. Stored as USD cents.
+    model_config = ConfigDict(extra="forbid")
+
+    amount_credits: int = Field(ge=0)
     # Omitted = keep the budget's current period/threshold (monthly / 80 %
     # for a new budget): an amount-only edit must not reset them.
     period: str | None = None
     soft_threshold_pct: int | None = None
     force: bool = False
+
+    @property
+    def amount_cents(self) -> int:
+        return credits.cents_from_credits(self.amount_credits)
 
 
 @router.get("/budgets/overview")
@@ -247,7 +256,7 @@ def usage_export(
                  "user_id": user_id, "model": model, "mode": mode,
                  "rows": len(rows)},
     )
-    csv_text = usage.rows_to_csv(rows)
+    csv_text = usage.rows_to_csv(rows, usage.EXPORT_COLUMNS.get(level))
     filename = f"usage-{level}-{window['from'].isoformat()}_{window['to'].isoformat()}.csv"
     return Response(
         content=csv_text,

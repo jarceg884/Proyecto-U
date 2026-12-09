@@ -10,6 +10,7 @@ import { getProviderToken } from "@/lib/provider-session";
 import type { TenantListResponse } from "@/lib/types";
 import { Badge, Button, ErrorState, PageHeader } from "@/components/ui";
 import { IconPlus } from "@/components/icons";
+import { AiCreditsCard } from "./ai-credits-card";
 import { TenantsTable } from "./tenants-table";
 
 const STATUS_FILTERS = [
@@ -83,6 +84,8 @@ export default async function TenantsPage({
           </div>
         }
       />
+
+      <AiCreditsCard rate={payload?.ai_credits} />
 
       {/* Filtro por estado (spec 026 REQ-SS-006) */}
       <div className="mb-4 flex flex-wrap items-center gap-2">

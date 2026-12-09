@@ -7,7 +7,7 @@ from sqlalchemy.exc import DataError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.status import HTTP_503_SERVICE_UNAVAILABLE
 
-from . import errors
+from . import credits, errors
 from .audit.router import admin_router as audit_admin_router
 from .audit.router import router as audit_router
 from .auth.panel import router as auth_panel_router
@@ -78,6 +78,13 @@ def create_app() -> FastAPI:
         response = await call_next(request)
         response.headers["X-Request-Id"] = request_id
         return response
+
+    # Spec 047 (D-047-03): money leaves the API toward an organization ONLY as
+    # AI Credits. Runs on every response; converts only tenant JSON.
+    @app.middleware("http")
+    async def ai_credits_middleware(request: Request, call_next):
+        response = await call_next(request)
+        return await credits.apply_tenant_view(request, response)
 
     app.add_exception_handler(ApiError, errors.api_error_handler)
     app.add_exception_handler(

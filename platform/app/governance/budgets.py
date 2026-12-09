@@ -13,9 +13,20 @@ import uuid as _uuid
 from sqlalchemy import text
 from sqlalchemy.engine import Connection
 
+from .. import credits
 from ..audit import service as audit
 from ..auth.service import Principal
 from ..errors import not_found, validation_failed
+
+
+def _credits_text(cents: Decimal | int | float) -> str:
+    """Amount for a message an organization reads (spec 047): AI Credits."""
+    value = credits.credits_from_cents(cents) or 0.0
+    text_value = f"{value:,.2f}"
+    if "." in text_value:
+        text_value = text_value.rstrip("0").rstrip(".")
+    unit = "AI Credit" if value == 1 else credits.UNIT
+    return f"{text_value} {unit}"
 
 
 # --- Period windows (D-GOV-07) ------------------------------------------------
@@ -330,8 +341,8 @@ def _check_force_below_spend(
     )
     if amount_cents < spent and not force:
         raise validation_failed(
-            f"Budget ({amount_cents} cents) is below the spend already "
-            f"incurred this period ({spent} cents). Pass force=true to "
+            f"Budget ({_credits_text(amount_cents)}) is below the spend already "
+            f"incurred this period ({_credits_text(spent)}). Pass force=true to "
             "confirm (the decision is audited)."
         )
     if amount_cents < spent and force:
@@ -359,9 +370,9 @@ def _check_force_below_allocations(
         return
     if not force:
         raise validation_failed(
-            f"{children} add up to {allocated_cents} cents, "
-            f"{allocated_cents - amount_cents} cents more than the new {parent} "
-            f"({amount_cents} cents). {remedy}, or pass force=true to confirm "
+            f"{children} add up to {_credits_text(allocated_cents)}, "
+            f"{_credits_text(allocated_cents - amount_cents)} more than the new {parent} "
+            f"({_credits_text(amount_cents)}). {remedy}, or pass force=true to confirm "
             "(the decision is audited)."
         )
     audit.emit(
@@ -445,8 +456,9 @@ def set_dept_budget(
         excess = total - old_amount + amount_cents - org["amount_cents"]
         raise validation_failed(
             f"Department budgets would exceed the organization budget by "
-            f"{excess} cents (Σ departments = {total - old_amount + amount_cents}"
-            f" > org = {org['amount_cents']})."
+            f"{_credits_text(excess)} (Σ departments = "
+            f"{_credits_text(total - old_amount + amount_cents)} > organization = "
+            f"{_credits_text(org['amount_cents'])})."
         )
     # REQ-BUD-003 seen from above: the department budget may drop below what is already
     # allocated to its people only with force=true (audited); set_user_budget checks the same
@@ -518,7 +530,7 @@ def set_user_budget(
         excess = total - old_amount + amount_cents - dept["amount_cents"]
         raise validation_failed(
             f"User budgets of the department would exceed the department "
-            f"budget by {excess} cents."
+            f"budget by {_credits_text(excess)}."
         )
     _check_force_below_spend(
         conn, principal, level="user", department_id=dept_id,

@@ -13,6 +13,7 @@
  */
 import { NextResponse, type NextRequest } from "next/server";
 import { config } from "@/lib/config";
+import { isGatewayInternalApiPath } from "@/lib/edge-routes";
 import {
   COOKIE,
   getRefreshToken,
@@ -91,6 +92,14 @@ async function handle(
   const segs = segments[0] === "api" ? segments.slice(1) : segments;
   const path = `/api/${segs.map(encodeURIComponent).join("/")}`;
   const search = new URL(request.url).search;
+
+  // Spec 047 (D-047-03): gateway-only routes (USD base prices) never reach a browser.
+  if (isGatewayInternalApiPath(path)) {
+    return NextResponse.json(
+      { error: { code: 404, reason: "not_found", message: "Not found.", request_id: null } },
+      { status: 404 },
+    );
+  }
 
   const session = await getSessionToken();
   const refresh = await getRefreshToken();

@@ -138,7 +138,7 @@ def test_subcent_spend_accumulates_in_ledger_and_counters(
     carol = mint(client, idp, "carol")
     me_before = client.get(
         "/api/budgets/me", headers=bearer_headers(carol)
-    ).json()["user"]["spent_cents"]
+    ).json()["user"]["spent_credits"]
 
     # Baseline de counters (la suite comparte estado entre archivos).
     base_user = _counter(admin_conn, "user", USER_CAROL)
@@ -180,7 +180,7 @@ def test_subcent_spend_accumulates_in_ledger_and_counters(
     # La API expone el gasto fraccionario como número JSON (AC-GOV-016c).
     me_after = client.get(
         "/api/budgets/me", headers=bearer_headers(carol)
-    ).json()["user"]["spent_cents"]
+    ).json()["user"]["spent_credits"]
     assert isinstance(me_after, (int, float))
     assert me_after - me_before == pytest.approx(0.04, abs=1e-6)
 
@@ -239,7 +239,7 @@ def test_cutoff_fires_on_accumulated_subcent_sum(
     # solo puede llegar por la SUMA de mis entradas sub-centavo.
     budget_amount = int(baseline) + 2
     resp = client.put(f"/api/budgets/user/{USER_BOB}",
-                      json={"amount_cents": budget_amount, "force": True},
+                      json={"amount_credits": budget_amount, "force": True},
                       headers=bearer_headers(bob))
     assert resp.status_code == 200, resp.text
 
@@ -296,7 +296,7 @@ def test_cutoff_fires_on_accumulated_subcent_sum(
         assert me["cutoff"] is True
         assert me["cutoff_level"] == "user"
         expected_spent = float(baseline) + float(per_call * to_cross)
-        assert me["user"]["spent_cents"] == pytest.approx(
+        assert me["user"]["spent_credits"] == pytest.approx(
             expected_spent, abs=1e-6
         )
     finally:

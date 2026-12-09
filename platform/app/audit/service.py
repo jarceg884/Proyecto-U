@@ -224,7 +224,7 @@ def _row_to_item(row) -> dict:
 
 EXPORT_COLUMNS = [
     "id", "seq", "ts", "actor_role", "actor_id", "action", "target_type",
-    "target_id", "device_id", "cost_cents", "payload", "hash_prev", "hash",
+    "target_id", "device_id", "cost_credits", "payload", "hash_prev", "hash",
 ]
 
 

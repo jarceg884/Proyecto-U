@@ -23,7 +23,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useApi } from "@/hooks/use-api";
 import { downloadBlob } from "@/lib/api-client";
-import { usd } from "@/lib/format";
+import { credits, creditsNumber } from "@/lib/format";
 import type {
   PresenceResponse,
   UsageRequestsPage,
@@ -236,7 +236,7 @@ export function UsagePage() {
       <Card>
         <CardHeader
           title="Usage by user"
-          description="Every request billed through the gateway, aggregated per user from the spend ledger."
+          description="Every request through the gateway, in AI Credits, aggregated per user from the spend ledger."
           actions={
             <div className="flex flex-wrap items-center gap-2">
               {/* Badge live — mismo lenguaje visual que la franja de Devices */}
@@ -368,7 +368,7 @@ export function UsagePage() {
 
           {/* Totales de la ventana */}
           {totals ? (
-            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
               <div className="rounded-lg border border-border-subtle p-3">
                 <p className="text-[10px] font-semibold uppercase tracking-wider text-faint">
                   Requests
@@ -388,18 +388,10 @@ export function UsagePage() {
               </div>
               <div className="rounded-lg border border-border-subtle p-3">
                 <p className="text-[10px] font-semibold uppercase tracking-wider text-faint">
-                  Billed
+                  AI Credits used
                 </p>
                 <p className="text-lg font-semibold text-foreground">
-                  {usd(totals.cost_billed_cents)}
-                </p>
-              </div>
-              <div className="rounded-lg border border-border-subtle p-3">
-                <p className="text-[10px] font-semibold uppercase tracking-wider text-faint">
-                  Base cost
-                </p>
-                <p className="text-lg font-semibold text-foreground">
-                  {usd(totals.cost_base_cents)}
+                  {creditsNumber(totals.cost_billed_credits)}
                 </p>
               </div>
             </div>
@@ -416,7 +408,7 @@ export function UsagePage() {
           ) : !summary.data?.users.length ? (
             <EmptyState
               title="No usage in this period"
-              description="No requests were billed in the selected window. Try a wider period."
+              description="No requests in the selected window. Try a wider period."
             />
           ) : (
             <Table>
@@ -427,7 +419,7 @@ export function UsagePage() {
                   <Th className="text-right">Requests</Th>
                   <Th className="text-right">Tokens in</Th>
                   <Th className="text-right">Tokens out</Th>
-                  <Th className="text-right">Billed</Th>
+                  <Th className="text-right">AI Credits</Th>
                   <Th>Models</Th>
                   <Th />
                 </tr>
@@ -458,7 +450,7 @@ export function UsagePage() {
                       <Td className="text-right">{u.tokens_in.toLocaleString()}</Td>
                       <Td className="text-right">{u.tokens_out.toLocaleString()}</Td>
                       <Td className="text-right font-medium">
-                        {usd(u.cost_billed_cents)}
+                        {creditsNumber(u.cost_billed_credits)}
                       </Td>
                       <Td>
                         <span className="flex flex-wrap gap-1">
@@ -496,7 +488,7 @@ export function UsagePage() {
         title={`Requests — ${drillFor?.display_name ?? ""}`}
         description={
           drillFor
-            ? `${drillFor.requests.toLocaleString()} request(s) in the selected window. ${usd(drillFor.cost_billed_cents)} billed.`
+            ? `${drillFor.requests.toLocaleString()} request(s) in the selected window. ${credits(drillFor.cost_billed_credits)} used.`
             : ""
         }
         onClose={() => setDrillFor(null)}
@@ -513,7 +505,7 @@ export function UsagePage() {
         ) : !drill.data?.requests.length ? (
           <EmptyState
             title="No requests"
-            description="Nothing billed for this user with the current filters."
+            description="No usage for this user with the current filters."
           />
         ) : (
           <div className="space-y-3">
@@ -525,7 +517,7 @@ export function UsagePage() {
                   <Th>Mode</Th>
                   <Th className="text-right">Tokens in</Th>
                   <Th className="text-right">Tokens out</Th>
-                  <Th className="text-right">Billed</Th>
+                  <Th className="text-right">AI Credits</Th>
                 </tr>
               </thead>
               <tbody>
@@ -543,7 +535,7 @@ export function UsagePage() {
                     <Td className="text-right">{r.tokens_in.toLocaleString()}</Td>
                     <Td className="text-right">{r.tokens_out.toLocaleString()}</Td>
                     <Td className="text-right font-medium">
-                      {usd(r.cost_billed_cents)}
+                      {creditsNumber(r.cost_billed_credits)}
                     </Td>
                   </tr>
                 ))}

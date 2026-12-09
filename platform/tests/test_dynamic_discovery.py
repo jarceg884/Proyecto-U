@@ -120,8 +120,8 @@ def _create_llm_connection(client, tokens, upstream, *, name=None):
             "kind": "llm",
             "metadata": {
                 "base_url": upstream.base_url,
-                "input_price_cents_per_m": 100,
-                "output_price_cents_per_m": 200,
+                "input_price_credits_per_m": 100,
+                "output_price_credits_per_m": 200,
             },
             "secret_value": UPSTREAM_SECRET,
         },
@@ -171,7 +171,7 @@ def test_connection_kind_llm_validation(client, idp):
         "/api/vault/connections",
         json={"name": "bad-llm2", "kind": "llm",
               "metadata": {"base_url": "http://x/v1",
-                           "input_price_cents_per_m": -5},
+                           "input_price_credits_per_m": -5},
               "secret_value": "k"},
         headers=bearer_headers(alice),
     )
@@ -214,7 +214,7 @@ def test_discovery_populates_catalog(client, idp, upstream, litellm_fake):
     assert row["source"] == "byok"
     assert row["provider"] == conn_name
     assert row["status"] == "available"
-    assert float(row["input_price_cents_per_m"]) == 100.0
+    assert float(row["input_price_credits_per_m"]) == 100.0
     # Central models remain
     assert "glm-5.2" in models and models["glm-5.2"]["source"] == "central"
 
@@ -622,8 +622,8 @@ def test_central_sync_against_live_upstream(
         # until a doc-stamped migration) and registered in the gateway.
         new = rows["glm-6-preview"]
         assert new["status"] == "available" and new["source"] == "central"
-        assert new["input_price_cents_per_m"] is None
-        assert new["output_price_cents_per_m"] is None
+        assert new["input_price_credits_per_m"] is None
+        assert new["output_price_credits_per_m"] is None
         assert "glm-6-preview" in litellm_fake.models
 
         # The retired model is no longer effective (fail-closed): verify 403.

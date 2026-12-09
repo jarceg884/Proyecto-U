@@ -18,8 +18,12 @@ def _actor_role(principal: Principal) -> str:
 
 @router.get("")
 def list_models(conn: Connection = Depends(get_tx)):
-    """Global model catalog (central MaaS + BYOK connections of the tenant;
-    pricing in USD cents/million)."""
+    """Global model catalog (central MaaS + BYOK connections of the tenant).
+
+    Spec 047 (D-047-07): this route serves organizations, so central prices
+    carry the tenant margin — the same billed amount its usage is charged —
+    and the credits middleware re-expresses them per million tokens. BYOK
+    rows are the organization's own provider prices (no margin)."""
     rows = conn.execute(
         text(
             "SELECT model_name, display_name, provider, context_tokens, "
@@ -29,7 +33,20 @@ def list_models(conn: Connection = Depends(get_tx)):
             "ORDER BY source DESC, model_name"
         )
     ).mappings()
-    return {"models": [dict(r) for r in rows]}
+    margin_bps = conn.execute(
+        text("SELECT maas_margin_bps FROM tenants")
+    ).scalar() or 0
+    from ..governance import spend as spend_service  # local: avoids an import cycle
+
+    models = []
+    for r in rows:
+        item = dict(r)
+        for key in ("input_price_cents_per_m", "output_price_cents_per_m",
+                    "cache_read_price_cents_per_m"):
+            item[key] = spend_service.billed_catalog_price(
+                item.get(key), item.get("source"), margin_bps)
+        models.append(item)
+    return {"models": models}
 
 
 # --- Catalog refresh (spec 032, D-032-03) -------------------------------------

@@ -137,8 +137,8 @@ def test_access_overview(client, idp):
     }
     glm = models["glm-5.2"]
     # Precio oficial MaaS (price-maas-0002, Period 1): $1.40 / $4.40 por M.
-    assert float(glm["input_price_cents_per_m"]) == 140
-    assert float(glm["output_price_cents_per_m"]) == 440
+    assert float(glm["input_price_credits_per_m"]) == 140
+    assert float(glm["output_price_credits_per_m"]) == 440
     # Contexto documentado (Model List intl): 1M contexto, 128K output.
     assert glm["context_tokens"] == 1_000_000
     assert glm["max_output_tokens"] == 128_000
@@ -210,7 +210,8 @@ def test_issue_key_one_time_and_gateway_restriction(
     plaintext = data["key"]
     assert plaintext.startswith("sk-fake-")
     assert data["allowed_models"] == ["glm-5.2"]
-    assert data["max_budget_usd"] == 1000.0  # Carol: 100000 cents
+    assert "max_budget_usd" not in data  # spec 047: credits only
+    assert data["max_budget_credits"] == 100000.0  # Carol: 100,000 credits
     assert data["budget_duration"] == "30d"
 
     # DB: solo el hash — el plaintext no existe en ninguna tabla.

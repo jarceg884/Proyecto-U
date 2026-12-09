@@ -78,13 +78,21 @@ SYNCER: bundle_client.BundleSyncer | None = None
 
 
 # ---------------------------------------------------------------------------
-# Formato de cifras (USD centavos → dólares; constitution: USD para montos)
+# Formato de cifras — spec 047: la organización solo ve AI Credits. El bundle
+# trae ``remaining_credits``; el agente jamás recibe un monto en dólares.
 # ---------------------------------------------------------------------------
-def _usd(cents: Any) -> str:
+CREDITS_UNIT = "AI Credits"
+
+
+def _credits(amount: Any) -> str:
     try:
-        return f"${int(cents) / 100:,.2f}"
+        value = float(amount)
     except (TypeError, ValueError):
         return "n/a"
+    text = f"{value:,.2f}"
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return f"{text} {CREDITS_UNIT}"
 
 
 def _mmss(seconds: Any) -> str:
@@ -131,14 +139,14 @@ def _budget_line(snapshot: dict[str, Any]) -> str:
 
     def _level(name: str) -> str:
         lvl = budget.get(name) or {}
-        remaining = lvl.get("remaining_cents")
+        remaining = lvl.get("remaining_credits")
         if remaining is None and not lvl.get("cutoff"):
             return f"{name}: no limit"  # no budget of its own at this level
         cutoff = "CUTOFF" if lvl.get("cutoff") else "ok"
         if isinstance(remaining, (int, float)):
-            # A budget lowered below the spend leaves $0.00, not a negative balance.
+            # A budget lowered below the spend leaves 0 credits, not a negative balance.
             remaining = max(0, remaining)
-        return f"{name}: {_usd(remaining)} ({cutoff})"
+        return f"{name}: {_credits(remaining)} ({cutoff})"
 
     return ", ".join(_level(n) for n in ("user", "dept", "org"))
 
@@ -268,7 +276,8 @@ def _on_pre_llm_call(**_: Any) -> dict[str, str] | None:
         "context": (
             "[organization governance] "
             f"mode=NORMAL, policy v{bundle.get('policy_version')}. "
-            f"Budget remaining — {_budget_line(snapshot)}.{cutoff_note} "
+            f"Budget remaining ({CREDITS_UNIT}, the organization's only unit; never "
+            f"express it in a currency) — {_budget_line(snapshot)}.{cutoff_note} "
             f"Approved models: {', '.join(bundle.get('approved_models') or []) or 'none'}. "
             f"Allowed tools: {', '.join(bundle.get('allowed_tools') or []) or 'none'}. "
             + sync_context

@@ -251,7 +251,7 @@ def test_ac036_02_03_enable_discovery_and_default_approval(
     assert models[chat]["source"] == "provider"
     assert models[chat]["provider"] == "default-prov"
     assert models[chat]["status"] == "available"
-    assert float(models[chat]["input_price_cents_per_m"]) == 100.0
+    assert float(models[chat]["input_price_credits_per_m"]) == 100.0
     # Central models remain untouched
     assert models["glm-5.2"]["source"] == "central"
 

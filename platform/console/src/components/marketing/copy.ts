@@ -138,7 +138,7 @@ const EN: SiteCopy = {
       terminal: "Terminal",
       browser: "Browser",
       budget: "Budget",
-      budgetValue: "$200.00 / month",
+      budgetValue: "10,000 AI Credits / month",
       allowed: "Allowed",
       blocked: "Blocked",
       caption:
@@ -178,7 +178,7 @@ const EN: SiteCopy = {
         },
         {
           term: "Budgets",
-          body: "Daily, weekly or monthly limits in USD for the organization, departments and people. When one runs out, access is cut automatically.",
+          body: "Daily, weekly or monthly limits in AI Credits for the organization, departments and people. When one runs out, access is cut automatically.",
         },
         {
           term: "Policies",
@@ -309,7 +309,7 @@ const ES: SiteCopy = {
       terminal: "Terminal",
       browser: "Navegador",
       budget: "Presupuesto",
-      budgetValue: "$200.00 / mes",
+      budgetValue: "10,000 AI Credits / mes",
       allowed: "Permitido",
       blocked: "Bloqueado",
       caption:
@@ -349,7 +349,7 @@ const ES: SiteCopy = {
         },
         {
           term: "Presupuestos",
-          body: "Límites diarios, semanales o mensuales en USD para la organización, los departamentos y las personas. Cuando uno se agota, el acceso se corta automáticamente.",
+          body: "Límites diarios, semanales o mensuales en AI Credits para la organización, los departamentos y las personas. Cuando uno se agota, el acceso se corta automáticamente.",
         },
         {
           term: "Políticas",

@@ -157,11 +157,11 @@ def test_usage_e2e_two_users_two_models(
     # Modelos distintos por usuario, con el modo correcto.
     assert carol["models"] == [
         {"model_name": QWEN, "mode": "byok", "requests": 2,
-         "cost_billed_cents": 2 * per_call_qwen_f},
+         "cost_billed_credits": 2 * per_call_qwen_f},
     ]
     assert bob["models"] == [
         {"model_name": DEEPSEEK, "mode": "central", "requests": 1,
-         "cost_billed_cents": per_call_deepseek_f},
+         "cost_billed_credits": per_call_deepseek_f},
     ]
     assert carol["byok_requests"] == 2
     assert bob["central_requests"] == 1
@@ -170,14 +170,14 @@ def test_usage_e2e_two_users_two_models(
     # (reconciliación por usuario, AC-035-006).
     n, billed, tin, tout = _ledger_sum_for_user(admin_conn, USER_CAROL)
     assert carol["requests"] == n
-    assert carol["cost_billed_cents"] == float(billed)
+    assert carol["cost_billed_credits"] == float(billed)
     assert carol["tokens_in"] == tin and carol["tokens_out"] == tout
-    assert carol["cost_billed_cents"] >= 2 * per_call_qwen_f
+    assert carol["cost_billed_credits"] >= 2 * per_call_qwen_f
 
     n, billed, tin, tout = _ledger_sum_for_user(admin_conn, USER_BOB)
     assert bob["requests"] == n
-    assert bob["cost_billed_cents"] == float(billed)
-    assert bob["cost_billed_cents"] >= per_call_deepseek_f
+    assert bob["cost_billed_credits"] == float(billed)
+    assert bob["cost_billed_credits"] >= per_call_deepseek_f
 
     # --- 5. Drill-down: los requests individuales de Carol, con los
     # montos por request correctos.
@@ -192,8 +192,9 @@ def test_usage_e2e_two_users_two_models(
         row = by_id[rid]
         assert row["model_name"] == QWEN
         assert row["mode"] == "byok"
-        assert row["cost_billed_cents"] == per_call_qwen_f
-        assert row["cost_base_cents"] == per_call_qwen_f  # byok sin margen
+        assert row["cost_billed_credits"] == per_call_qwen_f  # byok: no margin
+        # Spec 047: the provider's base cost never reaches the organization.
+        assert "cost_base_cents" not in row and "cost_base_credits" not in row
         assert row["tokens_in"] == litellm_fake.TOKENS_IN
         assert row["tokens_out"] == litellm_fake.TOKENS_OUT
         assert row["occurred_at"].startswith(
@@ -208,7 +209,7 @@ def test_usage_e2e_two_users_two_models(
                    if r["request_id"] == bob_request_id)
     assert bob_row["model_name"] == DEEPSEEK
     assert bob_row["mode"] == "central"
-    assert bob_row["cost_billed_cents"] == per_call_deepseek_f
+    assert bob_row["cost_billed_credits"] == per_call_deepseek_f
 
     # --- 6. Export CSV por request contiene las invocaciones reales,
     # y queda auditado (usage.exported).

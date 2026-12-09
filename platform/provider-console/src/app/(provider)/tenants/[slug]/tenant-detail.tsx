@@ -23,7 +23,7 @@ import type {
   TenantStatusResponse,
 } from "@/lib/types";
 import { adminConsoleLoginUrl } from "@/lib/config";
-import { usd, dateTime, usagePct } from "@/lib/format";
+import { credits, usd, usdToCredits, dateTime, usagePct } from "@/lib/format";
 import {
   Badge,
   Button,
@@ -40,7 +40,14 @@ import {
   IconPulse,
 } from "@/components/icons";
 
-export function TenantDetail({ tenant }: { tenant: TenantListItem }) {
+export function TenantDetail({
+  tenant,
+  creditsPerUsd,
+}: {
+  tenant: TenantListItem;
+  /** Spec 047: platform rate, to show what the organization sees. */
+  creditsPerUsd: number | null;
+}) {
   const { push } = useToast();
   const router = useRouter();
   const [status, setStatus] = useState(tenant.status);
@@ -51,6 +58,11 @@ export function TenantDetail({ tenant }: { tenant: TenantListItem }) {
   >(null);
   // Spec 026: budget inicial (USD) para la activación de un tenant pending.
   const [budgetUsd, setBudgetUsd] = useState("100");
+  const budgetUsdValue = Number.parseFloat(budgetUsd);
+  const creditsPreview =
+    Number.isFinite(budgetUsdValue) && budgetUsdValue > 0
+      ? usdToCredits(budgetUsdValue, creditsPerUsd)
+      : null;
   const [health, setHealth] = useState<HealthcheckResult | null>(null);
   const [healthBusy, setHealthBusy] = useState(false);
   const [healthError, setHealthError] = useState<string | null>(null);
@@ -308,6 +320,14 @@ export function TenantDetail({ tenant }: { tenant: TenantListItem }) {
                 {usd(tenant.spent_cents_period)}
               </span>
             </div>
+            {/* Spec 047: the organization reads these figures in AI Credits. */}
+            <div className="flex items-baseline justify-between text-xs text-muted">
+              <span>Organization sees</span>
+              <span className="tabular-nums">
+                {credits(tenant.spent_credits_period)} of{" "}
+                {credits(usdToCredits(orgBudgetCents / 100, creditsPerUsd))}
+              </span>
+            </div>
             <Progress
               pct={pct}
               tone={pct >= 90 ? "danger" : pct >= 70 ? "warning" : "accent"}
@@ -343,6 +363,11 @@ export function TenantDetail({ tenant }: { tenant: TenantListItem }) {
                   onChange={(e) => setBudgetUsd(e.target.value)}
                   className="w-full rounded-lg border border-border-subtle bg-surface px-3.5 py-2.5 text-sm text-foreground tabular-nums focus:border-accent focus:outline-none"
                 />
+                {creditsPreview !== null ? (
+                  <p className="mt-1.5 text-xs font-medium text-foreground tabular-nums">
+                    = {credits(creditsPreview)} for the organization
+                  </p>
+                ) : null}
                 <p className="mt-1.5 text-xs leading-relaxed text-muted">
                   One transaction: status → active, org budget assigned,
                   audited (tenant.activated + budget.assigned) and the
@@ -486,7 +511,7 @@ export function TenantDetail({ tenant }: { tenant: TenantListItem }) {
         }
         message={
           confirm === "activate"
-            ? `"${tenant.name}" will become active with an initial budget of USD ${Number.parseFloat(budgetUsd || "0").toFixed(2)}. Its admins will be notified and everything (agents, models, devices, spend) will start working against that budget. This action is audited.`
+            ? `"${tenant.name}" will become active with an initial budget of USD ${Number.parseFloat(budgetUsd || "0").toFixed(2)}${creditsPreview !== null ? ` (${credits(creditsPreview)} for the organization)` : ""}. Its admins will be notified and everything (agents, models, devices, spend) will start working against that budget. This action is audited.`
             : confirm === "delete"
               ? `"${tenant.name}" will be deleted FOREVER: its Keycloak realm, every user, department, budget, policy, device, agent, credential and audit event. There is no undo. This action is audited (tenant.deleted).`
               : confirm === "suspend"

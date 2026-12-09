@@ -504,19 +504,25 @@ def access_overview(
             "mode": r["mode"],
         })
     models = []
+    from ..governance import spend as spend_service  # local: avoids an import cycle
+
+    margin_bps = spend_service.tenant_margin_bps(conn)
     for r in rows:
         # Spec 043 (D-043-03): total hiding — BYOK disabled ⇒ no byok rows
         if not byok_allowed and r["source"] == "byok":
             continue
+        # Spec 047 (D-047-07): what the organization pays (margin included).
+        price = lambda key: spend_service.billed_catalog_price(  # noqa: E731
+            r[key], r["source"], margin_bps)
         models.append({
             "model_name": r["model_name"],
             "display_name": r["display_name"],
             "provider": r["provider"],
             "context_tokens": r["context_tokens"],
             "max_output_tokens": r["max_output_tokens"],
-            "input_price_cents_per_m": r["input_price_cents_per_m"],
-            "output_price_cents_per_m": r["output_price_cents_per_m"],
-            "cache_read_price_cents_per_m": r["cache_read_price_cents_per_m"],
+            "input_price_cents_per_m": price("input_price_cents_per_m"),
+            "output_price_cents_per_m": price("output_price_cents_per_m"),
+            "cache_read_price_cents_per_m": price("cache_read_price_cents_per_m"),
             "catalog_status": r["catalog_status"],
             "source": r["source"],
             "connection_id": (

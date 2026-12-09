@@ -64,6 +64,22 @@ def _apply_margin(
     return billed.quantize(_MILLI_CENT, rounding=ROUND_HALF_UP)
 
 
+def tenant_margin_bps(conn: Connection) -> int:
+    """Margin of the tenant in scope (RLS: the connection sees one row)."""
+    return int(conn.execute(text("SELECT maas_margin_bps FROM tenants")).scalar() or 0)
+
+
+def billed_catalog_price(
+    price_cents_per_m: Decimal | int | float | None, source: str | None, margin_bps: int,
+) -> Decimal | None:
+    """Catalog price as the ORGANIZATION pays it (spec 047, D-047-07): central
+    rows carry the tenant margin, BYOK rows are the organization's own price."""
+    if price_cents_per_m is None:
+        return None
+    mode = "byok" if source == "byok" else "central"
+    return _apply_margin(Decimal(str(price_cents_per_m)), mode, margin_bps)
+
+
 def _bump_counters(
     conn: Connection, tenant_id: str, *, user_id: str | None,
     department_id: str | None, billed_cents: Decimal, when: datetime,

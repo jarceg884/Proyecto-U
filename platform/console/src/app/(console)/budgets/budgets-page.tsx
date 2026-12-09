@@ -25,7 +25,7 @@ import type {
   BudgetStatus,
   WhoAmI,
 } from "@/lib/types";
-import { centsToInput, usd, usdToCents, usagePct } from "@/lib/format";
+import { creditsToInput, credits, parseCredits, usagePct } from "@/lib/format";
 import { BUDGET_FORCE_COPY, budgetForceReason, type BudgetForceReason } from "@/lib/budget-force";
 import {
   Badge,
@@ -48,7 +48,7 @@ interface EditTarget {
   departmentId?: string;
   userId?: string;
   name: string;
-  currentCents: number | null;
+  currentCredits: number | null;
 }
 
 /** "Monthly limit" / "Weekly limit" / "Daily limit" — the org budget's own period. */
@@ -87,15 +87,15 @@ export function BudgetsPage() {
 
   function openEdit(target: EditTarget) {
     setEdit(target);
-    setAmount(centsToInput(target.currentCents));
+    setAmount(creditsToInput(target.currentCredits));
     setForceReason(null);
   }
 
   async function submit(force: boolean) {
     if (!edit) return;
-    const cents = usdToCents(amount);
-    if (cents === null) {
-      push("error", "Enter a valid USD amount (max 2 decimals).");
+    const value = parseCredits(amount);
+    if (value === null) {
+      push("error", "Enter a whole number of AI Credits.");
       return;
     }
     setSubmitting(true);
@@ -111,7 +111,7 @@ export function BudgetsPage() {
       // weekly budget back into a monthly one on each edit).
       await api(path, {
         method: "PUT",
-        body: { amount_cents: cents, force },
+        body: { amount_credits: value, force },
       });
       push("success", `${edit.name} budget updated.`);
       setEdit(null);
@@ -136,7 +136,7 @@ export function BudgetsPage() {
   }
 
   const org = overview.data?.organization;
-  const orgPct = usagePct(org?.spent_cents ?? 0, org?.budget_cents);
+  const orgPct = usagePct(org?.spent_credits ?? 0, org?.budget_credits);
 
   return (
     <div className="space-y-6">
@@ -159,7 +159,7 @@ export function BudgetsPage() {
                   openEdit({
                     kind: "org",
                     name: "Organization",
-                    currentCents: org?.budget_cents ?? null,
+                    currentCredits: org?.budget_credits ?? null,
                   })
                 }
               >
@@ -187,14 +187,14 @@ export function BudgetsPage() {
                   {periodLimitLabel(org?.period)}
                 </p>
                 <p className="mt-0.5 text-3xl font-semibold tracking-tight text-foreground">
-                  {usd(org?.budget_cents)}
+                  {credits(org?.budget_credits)}
                 </p>
               </div>
               <div className="flex items-center gap-6 pb-1">
                 <div>
                   <p className="text-[11px] font-medium uppercase tracking-wide text-muted">Used</p>
                   <p className="mt-0.5 text-lg font-semibold text-foreground">
-                    {usd(org?.spent_cents)}
+                    {credits(org?.spent_credits)}
                     <span className="ml-1 text-xs font-normal text-muted">
                       ({orgPct}%)
                     </span>
@@ -208,12 +208,12 @@ export function BudgetsPage() {
               tone={org?.cutoff ? "danger" : orgPct >= 80 ? "warning" : "accent"}
             />
             <p className="text-xs text-muted">
-              {usd(overview.data?.dept_budgets_total_cents ?? 0)} allocated to
+              {credits(overview.data?.dept_budgets_total_credits ?? 0)} allocated to
               departments
-              {overview.data?.unassigned_cents != null
-                ? overview.data.unassigned_cents >= 0
-                  ? ` · ${usd(overview.data.unassigned_cents)} unallocated`
-                  : ` · ${usd(-overview.data.unassigned_cents)} more than this limit`
+              {overview.data?.unassigned_credits != null
+                ? overview.data.unassigned_credits >= 0
+                  ? ` · ${credits(overview.data.unassigned_credits)} unallocated`
+                  : ` · ${credits(-overview.data.unassigned_credits)} more than this limit`
                 : ""}
               . Department budgets must sum within this limit — raise it here
               to make room for more.
@@ -241,13 +241,13 @@ export function BudgetsPage() {
           <CardBody className="space-y-3">
             {/* Niveles depto — el techo org vive en la card destacada */}
             {(overview.data?.departments ?? []).map((d) => {
-              const pct = usagePct(d.spent_cents, d.budget_cents);
+              const pct = usagePct(d.spent_credits, d.budget_credits);
               // Cutoff mirrors the enforcement/read path (AC-GOV-012,
-              // edge amount=0): an explicit budget row of $0 IS a budget —
+              // edge amount=0): an explicit budget row of 0 credits IS a budget —
               // spent >= budget cuts off. No `> 0` guard here.
               const cutoff =
-                d.budget_cents != null &&
-                d.spent_cents >= d.budget_cents;
+                d.budget_credits != null &&
+                d.spent_credits >= d.budget_credits;
               return (
                 <div key={d.department_id} className="rounded-lg border border-border-subtle p-4">
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -258,13 +258,13 @@ export function BudgetsPage() {
                     </div>
                     <div className="flex items-center gap-4">
                       <p className="text-sm text-muted">
-                        Limit <span className="font-semibold text-foreground">{usd(d.budget_cents)}</span>
+                        Limit <span className="font-semibold text-foreground">{credits(d.budget_credits)}</span>
                         {periodSuffix(d.period)}
                       </p>
                       <p className="text-sm text-muted">
-                        Used <span className="font-semibold text-foreground">{usd(d.spent_cents)}</span>
+                        Used <span className="font-semibold text-foreground">{credits(d.spent_credits)}</span>
                       </p>
-                      <Button variant="secondary" size="sm" onClick={() => openEdit({ kind: "dept", departmentId: d.department_id, name: d.name, currentCents: d.budget_cents })}>
+                      <Button variant="secondary" size="sm" onClick={() => openEdit({ kind: "dept", departmentId: d.department_id, name: d.name, currentCredits: d.budget_credits })}>
                         Edit
                       </Button>
                     </div>
@@ -277,12 +277,12 @@ export function BudgetsPage() {
                       anida los usuarios del depto; cada fila edita via
                       PUT /api/budgets/user/{id} con Σ usuarios ≤ depto. */}
                   {d.users.map((u) => {
-                    const uPct = usagePct(u.spent_cents, u.budget_cents);
+                    const uPct = usagePct(u.spent_credits, u.budget_credits);
                     // Same rule as the dept level above (AC-GOV-012,
-                    // edge amount=0): explicit $0 budget can cut off.
+                    // edge amount=0): explicit 0-credit budget can cut off.
                     const uCutoff =
-                      u.budget_cents != null &&
-                      u.spent_cents >= u.budget_cents;
+                      u.budget_credits != null &&
+                      u.spent_credits >= u.budget_credits;
                     return (
                       <div
                         key={u.user_id}
@@ -297,11 +297,11 @@ export function BudgetsPage() {
                           </div>
                           <div className="flex items-center gap-4">
                             <p className="text-sm text-muted">
-                              Limit <span className="font-semibold text-foreground">{usd(u.budget_cents)}</span>
+                              Limit <span className="font-semibold text-foreground">{credits(u.budget_credits)}</span>
                               {periodSuffix(u.period)}
                             </p>
                             <p className="text-sm text-muted">
-                              Used <span className="font-semibold text-foreground">{usd(u.spent_cents)}</span>
+                              Used <span className="font-semibold text-foreground">{credits(u.spent_credits)}</span>
                             </p>
                             {canEditUserBudgets ? (
                               <Button
@@ -313,7 +313,7 @@ export function BudgetsPage() {
                                     kind: "user",
                                     userId: u.user_id,
                                     name: u.display_name || u.email,
-                                    currentCents: u.budget_cents,
+                                    currentCredits: u.budget_credits,
                                   })
                                 }
                               >
@@ -322,7 +322,7 @@ export function BudgetsPage() {
                             ) : null}
                           </div>
                         </div>
-                        {u.budget_cents != null ? (
+                        {u.budget_credits != null ? (
                           <div className="mt-2">
                             <Progress pct={uPct} tone={uCutoff ? "danger" : uPct >= 80 ? "warning" : "accent"} />
                           </div>
@@ -332,12 +332,12 @@ export function BudgetsPage() {
                   })}
 
                   {/* Σ usuarios vs depto — espejo del Σ deptos vs org */}
-                  {d.budget_cents != null ? (
+                  {d.budget_credits != null ? (
                     <p className="mt-2 text-xs text-muted">
-                      {d.budget_cents - d.user_budgets_total_cents >= 0
-                        ? `${usd(d.budget_cents - d.user_budgets_total_cents)} of the department budget remains unallocated — `
-                        : `User budgets add up to ${usd(d.user_budgets_total_cents - d.budget_cents)} more than the department budget — `}
-                      {usd(d.user_budgets_total_cents)} assigned to users.
+                      {d.budget_credits - d.user_budgets_total_credits >= 0
+                        ? `Unallocated in the department budget: ${credits(d.budget_credits - d.user_budgets_total_credits)} — `
+                        : `User budgets add up to ${credits(d.user_budgets_total_credits - d.budget_credits)} more than the department budget — `}
+                      {credits(d.user_budgets_total_credits)} assigned to users.
                     </p>
                   ) : null}
                 </div>
@@ -375,8 +375,8 @@ export function BudgetsPage() {
                 return (
                   <div key={level} className="rounded-lg border border-border-subtle p-3.5">
                     <p className="text-[11px] font-medium uppercase tracking-wide text-muted">{level}</p>
-                    <p className="mt-1 text-lg font-semibold text-foreground">{usd(s.budget_cents)}</p>
-                    <p className="text-xs text-muted">used {usd(s.spent_cents)}</p>
+                    <p className="mt-1 text-lg font-semibold text-foreground">{credits(s.budget_credits)}</p>
+                    <p className="text-xs text-muted">used {credits(s.spent_credits)}</p>
                     {s.cutoff ? <Badge tone="danger" className="mt-1.5">Cutoff</Badge> : null}
                   </div>
                 );
@@ -431,29 +431,29 @@ export function BudgetsPage() {
                   {p.organization ? (
                     <p className="text-muted">
                       Organization — budget{" "}
-                      <span className="font-semibold text-foreground">{usd(p.organization.budget_cents)}</span>, spent{" "}
-                      <span className="font-semibold text-foreground">{usd(p.organization.spent_cents)}</span>
+                      <span className="font-semibold text-foreground">{credits(p.organization.budget_credits)}</span>, spent{" "}
+                      <span className="font-semibold text-foreground">{credits(p.organization.spent_credits)}</span>
                     </p>
                   ) : null}
                   {p.departments.map((d) => (
                     <p key={d.department_id} className="text-muted">
                       └ {d.name ?? d.department_id} — budget{" "}
-                      <span className="font-semibold text-foreground">{usd(d.budget_cents)}</span>, spent{" "}
-                      <span className="font-semibold text-foreground">{usd(d.spent_cents)}</span>
+                      <span className="font-semibold text-foreground">{credits(d.budget_credits)}</span>, spent{" "}
+                      <span className="font-semibold text-foreground">{credits(d.spent_credits)}</span>
                     </p>
                   ))}
                   {p.users.map((u) => (
                     <p key={u.user_id} className="text-muted">
                       └ {u.display_name ?? u.user_id} (user) — budget{" "}
-                      <span className="font-semibold text-foreground">{usd(u.budget_cents)}</span>, spent{" "}
-                      <span className="font-semibold text-foreground">{usd(u.spent_cents)}</span>
+                      <span className="font-semibold text-foreground">{credits(u.budget_credits)}</span>, spent{" "}
+                      <span className="font-semibold text-foreground">{credits(u.spent_credits)}</span>
                     </p>
                   ))}
                   {p.by_model.length > 0 ? (
                     <p className="text-muted">
                       Models —{" "}
                       {p.by_model
-                        .map((m) => `${m.model_name}: ${usd(m.spent_cents)}`)
+                        .map((m) => `${m.model_name}: ${credits(m.spent_credits)}`)
                         .join(", ")}
                     </p>
                   ) : null}
@@ -471,10 +471,10 @@ export function BudgetsPage() {
         title={`Edit ${edit?.name ?? ""} budget`}
         description={
           edit?.kind === "org"
-            ? "Monthly limit in USD. Raising the organization budget is always allowed; lowering it below the spend already recorded asks for confirmation."
+            ? "Monthly limit in AI Credits. Raising the organization budget is always allowed; lowering it below the spend already recorded asks for confirmation."
             : edit?.kind === "user"
-              ? "Monthly limit in USD. The user budgets of a department must sum within the department budget."
-              : "Monthly limit in USD. Department budgets must sum within the organization budget."
+              ? "Monthly limit in AI Credits. The user budgets of a department must sum within the department budget."
+              : "Monthly limit in AI Credits. Department budgets must sum within the organization budget."
         }
         footer={
           <>
@@ -487,13 +487,13 @@ export function BudgetsPage() {
           </>
         }
       >
-        <Field label="Monthly limit (USD)" htmlFor="budget-amount">
+        <Field label="Monthly limit (AI Credits)" htmlFor="budget-amount">
           <Input
             id="budget-amount"
             value={amount}
             onChange={(e) => setAmount(e.target.value)}
-            inputMode="decimal"
-            placeholder="4000.00"
+            inputMode="numeric"
+            placeholder="10000"
           />
         </Field>
       </Dialog>

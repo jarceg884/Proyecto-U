@@ -1,38 +1,50 @@
 /**
- * Formateo (spec 009 D-AC-08): la API trabaja en centavos USD; la UI
- * formatea con Intl. UI copy en inglés (constitution VI).
+ * Formateo (spec 009 D-AC-08) — UI copy en inglés (constitution VI).
+ *
+ * Spec 047: una organización solo ve AI Credits. El API le entrega montos ya
+ * en créditos (`*_credits`) y recibe créditos enteros; los dólares no existen
+ * en esta consola.
  */
 
-/** Centavos → "$1,234.56" (USD). */
-export function usd(cents: number | null | undefined): string {
-  if (cents === null || cents === undefined) return "—";
-  return new Intl.NumberFormat("en-US", {
-    style: "currency",
-    currency: "USD",
-    maximumFractionDigits: 2,
-  }).format(cents / 100);
+/** Product name of the unit (labels, headings). */
+export const CREDITS_UNIT = "AI Credits";
+
+const CREDIT_FORMAT = new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 });
+const SMALL_CREDIT_FORMAT = new Intl.NumberFormat("en-US", { maximumFractionDigits: 4 });
+
+/** Number of credits without the unit: "10,000", "61.73", "0.0042". */
+export function creditsNumber(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return "—";
+  // A single request can cost a fraction of a credit: keep 4 decimals below 1.
+  const format = value !== 0 && Math.abs(value) < 1 ? SMALL_CREDIT_FORMAT : CREDIT_FORMAT;
+  return format.format(value);
 }
 
-/** Centavos → "$1,234.56 / M tokens" para precios por millón. */
-export function usdPerMillion(cents: number | null | undefined): string {
-  if (cents === null || cents === undefined) return "—";
-  return `${usd(cents)} / M`;
+/** Credits with the unit: "10,000 credits", "1 credit". */
+export function credits(value: number | null | undefined): string {
+  const number = creditsNumber(value);
+  if (number === "—") return number;
+  return `${number} ${value === 1 ? "credit" : "credits"}`;
 }
 
-/** USD decimales de un input → centavos enteros (D-AC-08: jamás float al API). */
-export function usdToCents(input: string): number | null {
-  const trimmed = input.trim().replace(/^\$/, "");
-  if (!/^\d+(\.\d{1,2})?$/.test(trimmed)) return null;
-  const [whole, frac = ""] = trimmed.split(".");
-  const cents =
-    parseInt(whole, 10) * 100 + parseInt((frac + "00").slice(0, 2), 10);
-  return Number.isSafeInteger(cents) ? cents : null;
+/** Price per million tokens: "70 credits / M". */
+export function creditsPerMillion(value: number | null | undefined): string {
+  if (value === null || value === undefined) return "—";
+  return `${credits(value)} / M`;
 }
 
-/** Centavos → string para un input de formulario ("1234.5"). */
-export function centsToInput(cents: number | null | undefined): string {
-  if (cents === null || cents === undefined) return "";
-  return (cents / 100).toFixed(2).replace(/\.00$/, "");
+/** Input → whole credits (budgets are set in whole AI Credits), or null. */
+export function parseCredits(input: string): number | null {
+  const trimmed = input.trim().replace(/,/g, "");
+  if (!/^\d+$/.test(trimmed)) return null;
+  const value = Number.parseInt(trimmed, 10);
+  return Number.isSafeInteger(value) ? value : null;
+}
+
+/** Credits → value for a form input ("10000"). */
+export function creditsToInput(value: number | null | undefined): string {
+  if (value === null || value === undefined) return "";
+  return String(Math.round(value));
 }
 
 /** ISO → fecha/hora local corta. */

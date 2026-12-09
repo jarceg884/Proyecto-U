@@ -186,7 +186,7 @@ def test_user_cutoff_blocks_keys_and_notifies(client, idp, litellm_fake,
     assert spent > 0, "el ingest anterior dejó gasto para Carol"
     # Presupuesto por debajo del gasto (force audita la decisión).
     resp = client.put(f"/api/budgets/user/{USER_CAROL}",
-                      json={"amount_cents": spent - 50, "force": True},
+                      json={"amount_credits": spent - 50, "force": True},
                       headers=bearer_headers(alice))
     assert resp.status_code == 200, resp.text
 
@@ -234,7 +234,7 @@ def test_threshold_notification_and_unblock(client, idp, litellm_fake, worker,
     budget = max(spent + 1, int(spent * 1.1))
     assert spent >= budget * 0.8  # sigue en zona de umbral
     resp = client.put(f"/api/budgets/user/{USER_CAROL}",
-                      json={"amount_cents": budget, "force": True},
+                      json={"amount_credits": budget, "force": True},
                       headers=bearer_headers(alice))
     assert resp.status_code == 200
 
@@ -282,11 +282,11 @@ def test_native_gateway_cutoff(client, idp, litellm_fake, admin_conn):
     # D-GOV-17: per_call_cents es Decimal exacto → int() para el API.
     per_call = litellm_fake.per_call_cents(QWEN)
     resp = client.put(f"/api/budgets/user/{USER_CAROL}",
-                      json={"amount_cents": int(2 * per_call), "force": True},
+                      json={"amount_credits": int(2 * per_call), "force": True},
                       headers=bearer_headers(alice))
     assert resp.status_code == 200
     key = _issue_key(client, alice, USER_CAROL)
-    assert key["max_budget_usd"] == float(2 * per_call / 100)
+    assert key["max_budget_credits"] == float(int(2 * per_call))
 
     status, _ = litellm_fake.chat(key["key"], QWEN)
     assert status == 200
@@ -300,7 +300,7 @@ def test_native_gateway_cutoff(client, idp, litellm_fake, admin_conn):
     # activas no se tocan y el gasto pendiente se ingesta en el siguiente
     # ciclo sin superar el presupuesto restaurado).
     resp = client.put(f"/api/budgets/user/{USER_CAROL}",
-                      json={"amount_cents": 100000, "force": True},
+                      json={"amount_credits": 100000, "force": True},
                       headers=bearer_headers(alice))
     assert resp.status_code == 200
 
@@ -320,7 +320,7 @@ def test_dept_cutoff_scopes_to_department(client, idp, litellm_fake, worker,
     dept_spent = _counter(admin_conn, "dept", DEPT_A1)
     assert dept_spent > 0
     resp = client.put(f"/api/budgets/dept/{DEPT_A1}",
-                      json={"amount_cents": 1, "force": True},
+                      json={"amount_credits": 1, "force": True},
                       headers=bearer_headers(alice))
     assert resp.status_code == 200
 
@@ -359,7 +359,7 @@ def test_dept_cutoff_scopes_to_department(client, idp, litellm_fake, worker,
 
     # Restaurar el presupuesto del depto y desbloquear (limpieza).
     resp = client.put(f"/api/budgets/dept/{DEPT_A1}",
-                      json={"amount_cents": 400000, "force": True},
+                      json={"amount_credits": 400000, "force": True},
                       headers=bearer_headers(alice))
     assert resp.status_code == 200
     worker()
@@ -378,7 +378,7 @@ def test_org_cutoff_and_tenant_isolation(client, idp, litellm_fake, worker,
     worker()
 
     resp = client.put("/api/budgets/org",
-                      json={"amount_cents": 1, "force": True},
+                      json={"amount_credits": 1, "force": True},
                       headers=bearer_headers(alice))
     assert resp.status_code == 200
 
@@ -411,7 +411,7 @@ def test_org_cutoff_and_tenant_isolation(client, idp, litellm_fake, worker,
 
     # Restaurar y desbloquear el tenant A (limpieza para QA downstream).
     resp = client.put("/api/budgets/org",
-                      json={"amount_cents": 1000000, "force": True},
+                      json={"amount_credits": 1000000, "force": True},
                       headers=bearer_headers(alice))
     assert resp.status_code == 200
     worker()

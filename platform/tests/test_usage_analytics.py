@@ -125,16 +125,16 @@ def test_usage_aggregate_reconciles_with_ledger(
     alice_row = by_user[USER_ALICE]
     # Carol: glm-5.2 con approval user-level BYOK → mode byok; margen A=0.
     assert carol["requests"] == 2
-    assert carol["cost_billed_cents"] == 140
+    assert carol["cost_billed_credits"] == 140
     assert carol["tokens_in"] == 20 and carol["tokens_out"] == 20
     assert carol["byok_requests"] == 2 and carol["central_requests"] == 0
     assert carol["department_id"] == DEPT_A1
     assert carol["models"] == [
         {"model_name": QWEN, "mode": "byok", "requests": 2,
-         "cost_billed_cents": 140},
+         "cost_billed_credits": 140},
     ]
     assert alice_row["requests"] == 1
-    assert alice_row["cost_billed_cents"] == 25
+    assert alice_row["cost_billed_credits"] == 25
     assert alice_row["central_requests"] == 1
 
     # Reconciliación (AC): totales == SQL directo al ledger de HOY.
@@ -144,7 +144,7 @@ def test_usage_aggregate_reconciles_with_ledger(
     )
     assert data["totals"] == {
         "requests": row[0], "tokens_in": row[1], "tokens_out": row[2],
-        "cost_base_cents": row[3], "cost_billed_cents": row[4],
+        "cost_billed_credits": row[4],  # spec 047: no provider base cost
     }
 
     # Ventana 30d: entra la entrada de hace 31 días SOLO en custom/∞;
@@ -167,7 +167,7 @@ def test_usage_aggregate_reconciles_with_ledger(
     carol_full = next(u for u in resp.json()["users"]
                       if u["user_id"] == USER_CAROL)
     assert carol_full["requests"] == 3
-    assert carol_full["cost_billed_cents"] == 1139
+    assert carol_full["cost_billed_credits"] == 1139
 
     # Filtro por modelo: solo deepseek → solo Alice.
     resp = client.get("/api/usage?period=today&model=" + DEEPSEEK,
@@ -301,7 +301,7 @@ def test_usage_requests_pagination(client, idp, admin_conn, ledger_sandbox):
     assert set(first) == {
         "request_id", "occurred_at", "user_id", "email", "display_name",
         "department_id", "model_name", "mode", "tokens_in", "tokens_out",
-        "cost_base_cents", "cost_billed_cents",
+        "cost_billed_credits",
     }
     assert first["user_id"] == USER_CAROL
     assert first["model_name"] == QWEN
@@ -359,11 +359,11 @@ def test_usage_export_csv_and_audit(client, idp, admin_conn, ledger_sandbox):
     assert resp.headers["content-type"].startswith("text/csv")
     assert "attachment" in resp.headers["content-disposition"]
     lines = resp.text.strip().splitlines()
+    # Spec 047 (D-047-05): AI Credits of the billed amount, no USD column.
     assert lines[0] == ("user_id,email,display_name,department,requests,"
-                        "tokens_in,tokens_out,cost_base_usd,"
-                        "cost_billed_usd,models")
+                        "tokens_in,tokens_out,credits,models")
     carol_line = next(l for l in lines if USER_CAROL in l)
-    assert ",1.00," in carol_line  # 100 cents → USD 2 decimales, sin símbolo
+    assert ",100.00," in carol_line  # 100 credits (test rate 100/USD), 2 decimals
     assert f"{QWEN}(byok):1" in carol_line
 
     # Nivel requests
@@ -373,11 +373,11 @@ def test_usage_export_csv_and_audit(client, idp, admin_conn, ledger_sandbox):
     lines = resp.text.strip().splitlines()
     assert lines[0] == ("request_id,occurred_at,email,display_name,"
                         "department_id,model_name,mode,tokens_in,"
-                        "tokens_out,cost_base_usd,cost_billed_usd")
+                        "tokens_out,credits")
     req_line = next(l for l in lines if f"{PREFIX}e2" in l)
-    # D-GOV-17 (AC-GOV-016c): filas por request en USD con 5 decimales —
-    # el sub-centavo debe ser visible, no truncado a $0.00 (gap B-2).
-    assert ",0.25000," in req_line  # 25 cents → USD 0.25000
+    # D-GOV-17 (AC-GOV-016c) + spec 047: per-request rows keep 4 decimals of
+    # AI Credits — a fraction of a credit stays visible (gap B-2).
+    assert req_line.endswith(",25.0000")  # 25 credits
     assert DEEPSEEK in req_line and "central" in req_line
 
     # Audit: usage.exported con el payload del filtro (2 exports).

@@ -12,7 +12,7 @@
 import { useMemo } from "react";
 import type { AuditEvent } from "@/lib/types";
 import type { ApiError } from "@/lib/api-client";
-import { timeOnly, shortId, usd } from "@/lib/format";
+import { timeOnly, shortId, credits } from "@/lib/format";
 import { Badge, Button, EmptyState, ErrorState, Skeleton } from "@/components/ui";
 import { IconAudit } from "@/components/icons";
 
@@ -188,8 +188,8 @@ export function AuditTimeline({
                           {e.target_type}:{shortId(e.target_id)}
                         </span>
                       ) : null}
-                      {e.cost_cents != null ? (
-                        <span className="text-xs text-foreground">{usd(e.cost_cents)}</span>
+                      {e.cost_credits != null ? (
+                        <span className="text-xs text-foreground">{credits(e.cost_credits)}</span>
                       ) : null}
                       {e.hash ? (
                         <span

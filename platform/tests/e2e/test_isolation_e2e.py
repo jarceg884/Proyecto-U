@@ -71,13 +71,13 @@ def test_api_cross_tenant_ids_are_404(client, idp, admin_conn):
 
     # Alice (A) no administra el departamento de B
     resp = client.put(f"/api/budgets/dept/{DEPT_B1}",
-                      json={"amount_cents": 100},
+                      json={"amount_credits": 100},
                       headers=bearer_headers(alice))
     assert resp.status_code == 404
 
     # Alice no toca el presupuesto de un usuario de B
     resp = client.put(f"/api/budgets/user/{USER_DAVE}",
-                      json={"amount_cents": 100},
+                      json={"amount_credits": 100},
                       headers=bearer_headers(alice))
     assert resp.status_code == 404
 
@@ -135,7 +135,7 @@ def test_api_provisioned_tenant_isolated(client, idp, admin_conn):
 
     # El admin de e2e no ve el departamento ni el dispositivo de A
     assert client.put(f"/api/budgets/dept/{DEPT_A1}",
-                      json={"amount_cents": 1},
+                      json={"amount_credits": 1},
                       headers=e2e_admin).status_code == 404
     assert client.get(f"/api/devices/{DEVICE_ALICE}",
                       headers=e2e_admin).status_code == 404

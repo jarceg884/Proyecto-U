@@ -61,13 +61,13 @@ def test_budget_history_closed_periods_and_reconciliation(
         # Períodos daily en los tres niveles → la ventana de AYER queda
         # cerrada; la de hoy no (aún vigente).
         _put_budget(client, "/api/budgets/org",
-                    {"amount_cents": 1_000_000, "period": "daily",
+                    {"amount_credits": 1_000_000, "period": "daily",
                      "force": True}, alice)
         _put_budget(client, f"/api/budgets/dept/{DEPT_A1}",
-                    {"amount_cents": 400_000, "period": "daily",
+                    {"amount_credits": 400_000, "period": "daily",
                      "force": True}, alice)
         _put_budget(client, f"/api/budgets/user/{USER_ALICE}",
-                    {"amount_cents": 200_000, "period": "daily",
+                    {"amount_credits": 200_000, "period": "daily",
                      "force": True}, alice)
 
         summary = _ingest([
@@ -88,18 +88,18 @@ def test_budget_history_closed_periods_and_reconciliation(
         assert window["period_end"] == yesterday.isoformat()
 
         # Alice usa modo central; margen del tenant A = 0 → billed = base.
-        assert window["organization"]["spent_cents"] == 150
-        assert window["organization"]["budget_cents"] == 1_000_000
+        assert window["organization"]["spent_credits"] == 150
+        assert window["organization"]["budget_credits"] == 1_000_000
         dept = next(d for d in window["departments"]
                     if d["department_id"] == DEPT_A1)
-        assert dept["spent_cents"] == 150
+        assert dept["spent_credits"] == 150
         assert dept["name"] == "IT"
         user = next(u for u in window["users"] if u["user_id"] == USER_ALICE)
-        assert user["spent_cents"] == 150
+        assert user["spent_credits"] == 150
 
         # Desglose por modelo en la ventana.
         assert window["by_model"] == [
-            {"model_name": QWEN, "spent_cents": 150},
+            {"model_name": QWEN, "spent_credits": 150},
         ]
 
         # Reconciliación (AC): el spent por nivel cuadra con el ledger.
@@ -111,7 +111,7 @@ def test_budget_history_closed_periods_and_reconciliation(
             )
             ledger_sum = cur.fetchone()[0]
         assert ledger_sum == 150
-        assert window["organization"]["spent_cents"] == ledger_sum
+        assert window["organization"]["spent_credits"] == ledger_sum
 
         # La ventana de HOY (vigente) no aparece: solo períodos cerrados.
         assert all(p["period_start"] != utc_today().isoformat()
@@ -135,13 +135,13 @@ def test_budget_history_closed_periods_and_reconciliation(
     finally:
         # Restaurar los períodos del seed (monthly).
         _put_budget(client, "/api/budgets/org",
-                    {"amount_cents": 1_000_000, "period": "monthly",
+                    {"amount_credits": 1_000_000, "period": "monthly",
                      "force": True}, alice)
         _put_budget(client, f"/api/budgets/dept/{DEPT_A1}",
-                    {"amount_cents": 400_000, "period": "monthly",
+                    {"amount_credits": 400_000, "period": "monthly",
                      "force": True}, alice)
         _put_budget(client, f"/api/budgets/user/{USER_ALICE}",
-                    {"amount_cents": 200_000, "period": "monthly",
+                    {"amount_credits": 200_000, "period": "monthly",
                      "force": True}, alice)
         # Limpiar las filas de ingesta directa de este test: la suite de
         # spend_cutoff cuenta el ledger del tenant A completo.

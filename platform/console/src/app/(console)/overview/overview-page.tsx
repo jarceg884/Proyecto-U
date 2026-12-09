@@ -9,7 +9,7 @@ import Link from "next/link";
 import { useApi } from "@/hooks/use-api";
 import { api, ApiError } from "@/lib/api-client";
 import type { BudgetOverview, PolicyList } from "@/lib/types";
-import { centsToInput, usd, usagePct } from "@/lib/format";
+import { creditsToInput, credits, parseCredits, usagePct } from "@/lib/format";
 import { BUDGET_FORCE_COPY, budgetForceReason, type BudgetForceReason } from "@/lib/budget-force";
 import {
   Badge,
@@ -43,17 +43,22 @@ export function OverviewPage() {
   const [wizardOpen, setWizardOpen] = useState(false);
 
   const org = overview.data?.organization;
-  const hasOrgBudget = org?.budget_cents != null;
+  const hasOrgBudget = org?.budget_credits != null;
 
   async function saveOrgBudget(force = false) {
     if (orgInput === null) return;
+    const amount = parseCredits(orgInput || "0");
+    if (amount === null) {
+      push("error", "Enter a whole number of AI Credits.");
+      return;
+    }
     setSavingOrg(true);
     try {
       // Amount only: the API keeps the budget's period and threshold (a fixed "monthly" here
       // turned a weekly or daily budget into a monthly one on every edit).
       await api("/api/budgets/org", {
         method: "PUT",
-        body: { amount_cents: Math.round(parseFloat(orgInput || "0") * 100), force },
+        body: { amount_credits: amount, force },
       });
       push("success", "Organization budget updated.");
       setOrgInput(null);
@@ -85,7 +90,7 @@ export function OverviewPage() {
               <Skeleton className="mt-2 h-8 w-28" />
             ) : org ? (
               <p className="mt-1.5 text-2xl font-semibold tracking-tight text-foreground">
-                {usd(org.budget_cents)}
+                {credits(org.budget_credits)}
               </p>
             ) : null}
           </CardBody>
@@ -98,15 +103,15 @@ export function OverviewPage() {
             ) : org ? (
               <>
                 <p className="mt-1.5 text-2xl font-semibold tracking-tight text-foreground">
-                  {usd(org.spent_cents)}
+                  {credits(org.spent_credits)}
                 </p>
                 <div className="mt-3">
                   <Progress
-                    pct={usagePct(org.spent_cents, org.budget_cents)}
+                    pct={usagePct(org.spent_credits, org.budget_credits)}
                     tone={
                       org.cutoff
                         ? "danger"
-                        : usagePct(org.spent_cents, org.budget_cents) >= 80
+                        : usagePct(org.spent_credits, org.budget_credits) >= 80
                           ? "warning"
                           : "accent"
                     }
@@ -127,7 +132,7 @@ export function OverviewPage() {
                   org.cutoff ? "text-danger" : "text-foreground"
                 }`}
               >
-                {usd(org.remaining_cents)}
+                {credits(org.remaining_credits)}
               </p>
             ) : null}
             {org?.cutoff ? (
@@ -151,7 +156,7 @@ export function OverviewPage() {
                   variant="secondary"
                   size="sm"
                   disabled={!hasOrgBudget}
-                  onClick={() => setOrgInput(centsToInput(org?.budget_cents))}
+                  onClick={() => setOrgInput(creditsToInput(org?.budget_credits))}
                 >
                   Edit
                 </Button>
@@ -173,7 +178,7 @@ export function OverviewPage() {
                 <p className="text-sm text-muted">
                   Current limit:{" "}
                   <span className="font-semibold text-foreground">
-                    {usd(org?.budget_cents)}
+                    {credits(org?.budget_credits)}
                   </span>{" "}
                   {org?.period === "weekly" ? "per week" : org?.period === "daily" ? "per day" : "per month"}.
                 </p>
@@ -181,13 +186,13 @@ export function OverviewPage() {
                 <div className="flex items-end gap-3">
                   <div className="w-44">
                     <label htmlFor="org-budget" className="mb-1.5 block text-xs font-medium text-foreground">
-                      New limit (USD)
+                      New limit (AI Credits)
                     </label>
                     <input
                       id="org-budget"
                       value={orgInput}
                       onChange={(e) => setOrgInput(e.target.value)}
-                      inputMode="decimal"
+                      inputMode="numeric"
                       className="w-full rounded-lg border border-border-subtle bg-surface px-3 py-2 text-sm transition-all duration-150 hover:border-foreground/25 focus:border-foreground/40 focus:ring-[3px] focus:ring-foreground/[0.08] focus:outline-none"
                     />
                   </div>
@@ -263,12 +268,12 @@ export function OverviewPage() {
             </thead>
             <tbody>
               {overview.data!.departments.map((d) => {
-                const pct = usagePct(d.spent_cents, d.budget_cents);
+                const pct = usagePct(d.spent_credits, d.budget_credits);
                 return (
                   <tr key={d.department_id} className="hover:bg-surface-alt/50">
                     <Td className="font-medium">{d.name}</Td>
-                    <Td>{usd(d.budget_cents)}</Td>
-                    <Td>{usd(d.spent_cents)}</Td>
+                    <Td>{credits(d.budget_credits)}</Td>
+                    <Td>{credits(d.spent_credits)}</Td>
                     <Td>{d.members}</Td>
                     <Td>
                       <div className="flex items-center gap-2">
@@ -282,11 +287,11 @@ export function OverviewPage() {
             </tbody>
           </Table>
         )}
-        {overview.data?.unassigned_cents != null ? (
+        {overview.data?.unassigned_credits != null ? (
           <p className="border-t border-border-subtle px-5 py-3 text-xs text-muted">
-            {overview.data.unassigned_cents >= 0
-              ? `${usd(overview.data.unassigned_cents)} remains unallocated.`
-              : `Department budgets add up to ${usd(-overview.data.unassigned_cents)} more than the organization budget.`}
+            {overview.data.unassigned_credits >= 0
+              ? `Unallocated: ${credits(overview.data.unassigned_credits)}.`
+              : `Department budgets add up to ${credits(-overview.data.unassigned_credits)} more than the organization budget.`}
           </p>
         ) : null}
       </Card>

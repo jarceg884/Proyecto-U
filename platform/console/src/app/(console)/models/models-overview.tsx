@@ -10,6 +10,7 @@
  */
 import { useMemo, useState } from "react";
 import { api, ApiError } from "@/lib/api-client";
+import { creditsNumber } from "@/lib/format";
 import { useApi } from "@/hooks/use-api";
 import {
   Badge,
@@ -35,9 +36,9 @@ interface ModelRow {
   provider: string;
   context_tokens: number | null;
   max_output_tokens: number | null;
-  input_price_cents_per_m: number | null;
-  output_price_cents_per_m: number | null;
-  cache_read_price_cents_per_m: number | null;
+  input_price_credits_per_m: number | null;
+  output_price_credits_per_m: number | null;
+  cache_read_price_credits_per_m: number | null;
   status: string;
   source: string;
 }
@@ -61,11 +62,6 @@ const PROVIDER_PRESETS = [
   { key: "deepseek", label: "DeepSeek", base_url: "https://api.deepseek.com/v1" },
   { key: "custom", label: "Otro (OpenAI-compatible)", base_url: "" },
 ];
-
-function usd(cents: number | null | undefined): string {
-  if (cents == null) return "—";
-  return `$${(cents / 100).toFixed(2)}`;
-}
 
 function fmtTokens(n: number | null | undefined): string {
   if (n == null) return "—";
@@ -110,8 +106,8 @@ export function ModelsOverviewPage() {
           kind: "llm",
           metadata: {
             base_url: baseUrl,
-            input_price_cents_per_m: 0,
-            output_price_cents_per_m: 0,
+            input_price_credits_per_m: 0,
+            output_price_credits_per_m: 0,
           },
           secret_value: apiKey,
         },
@@ -299,9 +295,9 @@ export function ModelsOverviewPage() {
                 <Th>Modelo</Th>
                 <Th>Proveedor</Th>
                 <Th>Contexto</Th>
-                <Th>Input / M</Th>
-                <Th>Output / M</Th>
-                <Th>Cache hit / M</Th>
+                <Th>Input (credits / M)</Th>
+                <Th>Output (credits / M)</Th>
+                <Th>Cache hit (credits / M)</Th>
                 <Th>Estado</Th>
               </tr>
             </thead>
@@ -314,9 +310,9 @@ export function ModelsOverviewPage() {
                   </Td>
                   <Td className="text-xs">{model.provider}</Td>
                   <Td className="text-xs">{fmtTokens(model.context_tokens)}</Td>
-                  <Td className="text-xs">{usd(model.input_price_cents_per_m)}</Td>
-                  <Td className="text-xs">{usd(model.output_price_cents_per_m)}</Td>
-                  <Td className="text-xs">{usd(model.cache_read_price_cents_per_m)}</Td>
+                  <Td className="text-xs">{creditsNumber(model.input_price_credits_per_m)}</Td>
+                  <Td className="text-xs">{creditsNumber(model.output_price_credits_per_m)}</Td>
+                  <Td className="text-xs">{creditsNumber(model.cache_read_price_credits_per_m)}</Td>
                   <Td><Badge tone={model.status === "available" ? "success" : "neutral"}>{model.status}</Badge></Td>
                 </tr>
               ))}

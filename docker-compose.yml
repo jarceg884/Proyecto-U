@@ -105,6 +105,9 @@ x-api-env: &api-env
   # healthcheck). Dev: 127.0.0.1:8000. Servidor: TRUST_API_HOST=0.0.0.0.
   TRUST_API_HOST: ${TRUST_API_HOST:-127.0.0.1}
   TRUST_API_PORT: ${TRUST_API_PORT:-8000}
+  # Spec 047: AI Credits por USD facturado (las organizaciones solo ven
+  # créditos; el proveedor ve USD + equivalencias). 50 ⇒ 1.000 créditos = $20.
+  TRUST_AI_CREDITS_PER_USD: ${TRUST_AI_CREDITS_PER_USD:-50}
 
 services:
   db:

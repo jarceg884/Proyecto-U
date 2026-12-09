@@ -145,11 +145,11 @@ def test_ac38_001_profile_templates_catalog(client, idp, ob):
     for t in templates:
         assert t["name"] and t["name_es"]
         assert t["description"] and t["description_es"]
-        assert t["suggested_monthly_budget_usd"] > 0
+        assert t["suggested_monthly_budget_credits"] > 0
     # Read-only: no tenant data leaks into the catalog payload.
     assert set(templates[0]) == {
         "key", "name", "name_es", "description", "description_es",
-        "suggested_monthly_budget_usd",
+        "suggested_monthly_budget_credits",
     }
     # Without a session -> 401.
     resp = client.get("/api/org/profile-templates")
@@ -187,7 +187,7 @@ def test_ac38_004_wizard_flow(client, admin_conn, idp, ob):
     assert {d["name"] for d in deptos} == {
         "General", "Finanzas", "Marketing", "Ventas", "Recursos Humanos"
     }
-    assert all(d["budget_cents"] is None for d in deptos)
+    assert all(d["budget_credits"] is None for d in deptos)
 
     # Close the onboarding: 4x department.created already audited by the
     # CRUD; the close emits onboarding.structure_completed {wizard, 4, 0, 0}.
@@ -282,7 +282,7 @@ def test_ac38_007_overview_empty_org(client, idp, ob):
     assert resp.status_code == 200, resp.text
     deptos = resp.json()["departments"]
     assert [d["name"] for d in deptos] == ["General"]
-    assert all(d["budget_cents"] is None for d in deptos)
+    assert all(d["budget_credits"] is None for d in deptos)
 
 
 # ---------------------------------------------------------------------------
