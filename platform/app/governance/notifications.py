@@ -9,6 +9,29 @@ import uuid
 from sqlalchemy import text
 from sqlalchemy.engine import Connection
 
+from .. import credits
+
+
+def activation_message(initial_credits: float | None) -> str:
+    """Text of the ``tenant_activated`` notice (spec 047, D-047-06): the
+    organization reads its initial budget in AI Credits, never in USD."""
+    amount = f"{initial_credits or 0:,.0f}"
+    return (
+        "Your organization is now active. An initial budget of "
+        f"{amount} {credits.UNIT} has been assigned."
+    )
+
+
+def _rendered_payload(kind: str, payload):
+    """Notices stored before spec 047 carry a USD sentence; the message is
+    re-rendered from the stored amount so every reader sees credits."""
+    if kind == "tenant_activated" and isinstance(payload, dict) \
+            and payload.get("initial_budget_usd") is not None:
+        payload = dict(payload)
+        payload["message"] = activation_message(
+            credits.credits_from_usd(payload["initial_budget_usd"]))
+    return payload
+
 
 def notify(
     conn: Connection, *, tenant_id: str, user_id: str,
@@ -82,7 +105,8 @@ def list_for_user(
     ).mappings()
     return [
         {
-            "id": str(r["id"]), "type": r["type"], "payload": r["payload"],
+            "id": str(r["id"]), "type": r["type"],
+            "payload": _rendered_payload(r["type"], r["payload"]),
             "read_at": r["read_at"].isoformat() if r["read_at"] else None,
             "created_at": r["created_at"].isoformat(),
         }

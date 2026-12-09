@@ -98,7 +98,7 @@ def test_daily_rollover_resets_counter_and_unblocks(
     # Presupuesto daily holgado primero (force: puede haber gasto hoy de
     # tests anteriores con ventana daily).
     resp = client.put(f"/api/budgets/user/{USER_ALICE}",
-                      json={"amount_cents": 100_000, "period": "daily",
+                      json={"amount_credits": 100_000, "period": "daily",
                             "force": True},
                       headers=bearer_headers(alice))
     assert resp.status_code == 200, resp.text
@@ -114,7 +114,7 @@ def test_daily_rollover_resets_counter_and_unblocks(
     # del API es amount_cents entero → coerción (el gasto ingestado aquí es
     # entero, la coerción es exacta).
     resp = client.put(f"/api/budgets/user/{USER_ALICE}",
-                      json={"amount_cents": int(spent_today), "period": "daily",
+                      json={"amount_credits": int(spent_today), "period": "daily",
                             "force": True},
                       headers=bearer_headers(alice))
     assert resp.status_code == 200, resp.text
@@ -136,13 +136,13 @@ def test_daily_rollover_resets_counter_and_unblocks(
     me = client.get("/api/budgets/me", headers=bearer_headers(alice))
     assert me.status_code == 200, me.text
     body = me.json()
-    assert body["user"]["spent_cents"] == 0
+    assert body["user"]["spent_credits"] == 0
     assert body["user"]["cutoff"] is False
     assert body["cutoff"] is False
 
     # Limpieza: devolver el presupuesto de Alice al seed (monthly $2,000).
     resp = client.put(f"/api/budgets/user/{USER_ALICE}",
-                      json={"amount_cents": 200_000, "period": "monthly",
+                      json={"amount_credits": 200_000, "period": "monthly",
                             "force": True},
                       headers=bearer_headers(alice))
     assert resp.status_code == 200, resp.text

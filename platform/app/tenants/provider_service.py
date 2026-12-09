@@ -16,6 +16,7 @@ from datetime import date
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
+from .. import credits
 from ..audit import service as audit_service
 from ..db import set_tenant
 from ..errors import conflict, not_found, validation_failed
@@ -89,8 +90,11 @@ def list_tenants(
         # gasto invisible del gap B-2, ahora en el panel del proveedor.
         # _cents_out: int si es entero (contrato previo), float si hay fracción.
         item["spent_cents_period"] = _cents_out(stats["spent_cents_period"])
+        # Spec 047 (D-047-09): the provider sees USD and its AI Credits twin.
+        item["org_budget_credits"] = credits.credits_from_cents(item["org_budget_cents"])
+        item["spent_credits_period"] = credits.credits_from_cents(item["spent_cents_period"])
         tenants.append(item)
-    return {"tenants": tenants}
+    return {"tenants": tenants, "ai_credits": credits.equivalences()}
 
 
 def set_tenant_status(
@@ -221,11 +225,10 @@ def activate_tenant(
         notified = inbox.notify_role(
             conn, tenant_id=tenant_id, role_key="org_admin",
             type="tenant_activated",
+            # Spec 047 (D-047-06): the organization reads its budget in AI
+            # Credits; the stored amount stays USD (converted when read).
             payload={
-                "message": (
-                    "Your organization is now active. An initial budget of "
-                    f"USD {initial_budget_usd:.2f} has been assigned."
-                ),
+                "message": inbox.activation_message(credits.credits_from_cents(amount_cents)),
                 "initial_budget_usd": initial_budget_usd,
                 "activated_by": "provider",
             },

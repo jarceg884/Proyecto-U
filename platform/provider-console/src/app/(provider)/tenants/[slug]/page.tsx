@@ -17,12 +17,14 @@ export default async function TenantDetailPage({
   const token = await getProviderToken();
 
   let tenant: TenantListItem | null = null;
+  let creditsPerUsd: number | null = null;
   let error: { status: number; reason: string; message: string } | null = null;
   try {
     const payload = await api<TenantListResponse>("/api/admin/tenants", {
       bearer: token,
     });
     tenant = payload.tenants.find((t) => t.slug === slug) ?? null;
+    creditsPerUsd = payload.ai_credits?.credits_per_usd ?? null;
     if (!tenant) {
       error = {
         status: 404,
@@ -58,5 +60,5 @@ export default async function TenantDetailPage({
     );
   }
 
-  return <TenantDetail tenant={tenant} />;
+  return <TenantDetail tenant={tenant} creditsPerUsd={creditsPerUsd} />;
 }

@@ -19,10 +19,22 @@ export interface TenantListItem {
   };
   org_budget_cents: number;
   spent_cents_period: number;
+  /** Spec 047: the same amounts as the organization sees them. */
+  org_budget_credits: number | null;
+  spent_credits_period: number | null;
+}
+
+/** Spec 047: the platform rate (organizations only ever see credits). */
+export interface AiCreditsRate {
+  unit: string;
+  credits_per_usd: number;
+  usd_per_credit: number;
+  usd_per_1000_credits: number;
 }
 
 export interface TenantListResponse {
   tenants: TenantListItem[];
+  ai_credits: AiCreditsRate;
 }
 
 /** Estado canónico del tenant (spec 004 tenant_state). */

@@ -75,11 +75,11 @@ def test_overview_reports_monthly_spend_without_own_budget(client, idp, admin_co
         return next(u for u in finance["users"] if u["user_id"] == USER_BOB)
 
     before = bob_row()
-    assert before["budget_cents"] is None and before["period"] is None
+    assert before["budget_credits"] is None and before["period"] is None
     _ingest("acct-bob-1", USER_BOB, 250)
     after = bob_row()
-    assert Decimal(str(after["spent_cents"])) == Decimal(str(before["spent_cents"])) + 250
-    assert Decimal(str(after["spent_cents"])) == _ledger_sum(admin_conn, "user_id", USER_BOB, "monthly")
+    assert Decimal(str(after["spent_credits"])) == Decimal(str(before["spent_credits"])) + 250
+    assert Decimal(str(after["spent_credits"])) == _ledger_sum(admin_conn, "user_id", USER_BOB, "monthly")
 
 
 def test_weekly_budget_counts_spend_already_in_the_window(client, idp, admin_conn,
@@ -94,18 +94,18 @@ def test_weekly_budget_counts_spend_already_in_the_window(client, idp, admin_con
     # Below what the week already spent: needs force (the old counter-based check read the
     # not-yet-existing weekly counter as 0 and let it through).
     refused = _put(client, f"/api/budgets/user/{USER_CAROL}",
-                   {"amount_cents": 100, "period": "weekly"}, alice)
+                   {"amount_credits": 100, "period": "weekly"}, alice)
     assert refused.status_code == 422, refused.text
     assert "force=true" in refused.text
 
     ok = _put(client, f"/api/budgets/user/{USER_CAROL}",
-              {"amount_cents": 100000, "period": "weekly"}, alice)
+              {"amount_credits": 100000, "period": "weekly"}, alice)
     assert ok.status_code == 200, ok.text
     assert ok.json()["period"] == "weekly"
 
     mine = client.get("/api/budgets/me", headers=bearer_headers(carol))
     assert mine.status_code == 200, mine.text
-    assert Decimal(str(mine.json()["user"]["spent_cents"])) == week_spent
+    assert Decimal(str(mine.json()["user"]["spent_credits"])) == week_spent
     (spent, budget, period_end), week_end = _counter(admin_conn, "user", USER_CAROL, "weekly")
     assert (spent, budget, period_end) == (week_spent, 100000, week_end)
 
@@ -114,7 +114,7 @@ def test_counter_carries_the_budget_in_force(client, idp, admin_conn, tenant_a_b
     """budget_counters.budget_cents (read by the closed-period history) follows budget edits and
     ingestion, never the budget of the window's first spend."""
     alice = mint(client, idp, "alice")
-    resp = _put(client, f"/api/budgets/dept/{DEPT_A2}", {"amount_cents": 250000}, alice)
+    resp = _put(client, f"/api/budgets/dept/{DEPT_A2}", {"amount_credits": 250000}, alice)
     assert resp.status_code == 200, resp.text
     (spent, budget, _end), _ = _counter(admin_conn, "dept", DEPT_A2, "monthly")
     assert budget == 250000
@@ -136,10 +136,10 @@ def test_amount_only_edit_keeps_period_and_threshold(client, idp, admin_conn,
     """What the console sends ({amount_cents, force}) changes the amount and nothing else."""
     alice = mint(client, idp, "alice")
     first = _put(client, "/api/budgets/org",
-                 {"amount_cents": 1_000_000, "period": "weekly", "soft_threshold_pct": 90,
+                 {"amount_credits": 1_000_000, "period": "weekly", "soft_threshold_pct": 90,
                   "force": True}, alice)
     assert first.status_code == 200, first.text
-    second = _put(client, "/api/budgets/org", {"amount_cents": 1_100_000}, alice)
+    second = _put(client, "/api/budgets/org", {"amount_credits": 1_100_000}, alice)
     assert second.status_code == 200, second.text
     assert second.json()["period"] == "weekly"
     with admin_conn.cursor() as cur:
@@ -147,7 +147,7 @@ def test_amount_only_edit_keeps_period_and_threshold(client, idp, admin_conn,
             "SELECT amount_cents, period, soft_threshold_pct FROM budgets "
             "WHERE tenant_id = %s AND level = 'org' AND status = 'active'", (TENANT_A,))
         assert cur.fetchone() == (1_100_000, "weekly", 90)
-    unknown = _put(client, "/api/budgets/org", {"amount_cents": 1_100_000, "period": "yearly"},
+    unknown = _put(client, "/api/budgets/org", {"amount_credits": 1_100_000, "period": "yearly"},
                    alice)
     assert unknown.status_code == 422, unknown.text
 

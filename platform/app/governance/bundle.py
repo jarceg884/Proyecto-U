@@ -41,6 +41,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import FileResponse
 from sqlalchemy import text
 
+from .. import credits
 from ..auth.service import (
     Principal,
     SESSION_PREFIX,
@@ -473,17 +474,21 @@ def compile_bundle_payload(
             conn, principal
         ),
         "approved_models": approved_models,
+        # Spec 047 (D-047-08): the device only ever learns AI Credits.
         "budget": {
             "user": {
-                "remaining_cents": budget_status["user"]["remaining_cents"],
+                "remaining_credits": credits.credits_from_cents(
+                    budget_status["user"]["remaining_cents"]),
                 "cutoff": budget_status["user"]["cutoff"],
             },
             "dept": {
-                "remaining_cents": budget_status["department"]["remaining_cents"],
+                "remaining_credits": credits.credits_from_cents(
+                    budget_status["department"]["remaining_cents"]),
                 "cutoff": budget_status["department"]["cutoff"],
             },
             "org": {
-                "remaining_cents": budget_status["organization"]["remaining_cents"],
+                "remaining_credits": credits.credits_from_cents(
+                    budget_status["organization"]["remaining_cents"]),
                 "cutoff": budget_status["organization"]["cutoff"],
             },
         },

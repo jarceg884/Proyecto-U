@@ -21,6 +21,7 @@ from sqlalchemy import text
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import IntegrityError
 
+from .. import credits
 from ..audit import service as audit
 from ..auth.service import Principal, get_principal, get_tx, require_mfa
 from ..config import get_settings
@@ -129,17 +130,29 @@ def _validate_metadata(kind: str, metadata: dict) -> dict:
                 "LLM connections require metadata 'base_url' "
                 "(http/https OpenAI-compatible endpoint)."
             )
-        # Admin-declared BYOK pricing (¢/M USD); 0 = unknown cost.
-        for key in ("input_price_cents_per_m", "output_price_cents_per_m"):
-            value = metadata.get(key)
+        # Admin-declared BYOK pricing. Spec 047 (D-047-04): the organization
+        # declares it in AI Credits per million tokens; it is stored as USD
+        # cents per million so discovery, the catalog and the gateway cost map
+        # keep one unit. Reads convert back (credits middleware). 0 = unknown.
+        metadata = dict(metadata)
+        for side in ("input", "output"):
+            stored_key = f"{side}_price_cents_per_m"
+            key = f"{side}_price_credits_per_m"
+            if stored_key in metadata:
+                raise validation_failed(
+                    f"Metadata '{stored_key}' is not accepted: declare prices in "
+                    f"AI Credits per million tokens ('{key}')."
+                )
+            value = metadata.pop(key, None)
             if value is None:
                 continue
             if isinstance(value, bool) or not isinstance(value, (int, float)) \
                     or value < 0:
                 raise validation_failed(
-                    f"Metadata '{key}' must be a number >= 0 (USD cents per "
+                    f"Metadata '{key}' must be a number >= 0 (AI Credits per "
                     "million tokens)."
                 )
+            metadata[stored_key] = credits.price_cents_from_credits(value)
     # 'custom': free-form non-secret metadata.
     return metadata
 

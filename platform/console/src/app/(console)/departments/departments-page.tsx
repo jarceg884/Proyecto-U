@@ -17,7 +17,7 @@ import { useState } from "react";
 import { useApi } from "@/hooks/use-api";
 import { api, ApiError } from "@/lib/api-client";
 import type { BudgetOverview, PolicyList } from "@/lib/types";
-import { centsToInput, usd, usdToCents, usagePct } from "@/lib/format";
+import { creditsToInput, credits, parseCredits, usagePct } from "@/lib/format";
 import { BUDGET_FORCE_COPY, budgetForceReason, type BudgetForceReason } from "@/lib/budget-force";
 import {
   Badge,
@@ -127,9 +127,9 @@ export function DepartmentsPage() {
 
   async function saveBudget(force = false) {
     if (!editId) return;
-    const cents = usdToCents(amount);
-    if (cents === null) {
-      push("error", "Enter a valid USD amount (max 2 decimals).");
+    const value = parseCredits(amount);
+    if (value === null) {
+      push("error", "Enter a whole number of AI Credits.");
       return;
     }
     setSubmitting(true);
@@ -138,7 +138,7 @@ export function DepartmentsPage() {
       // turned a weekly or daily budget into a monthly one on every edit).
       await api(`/api/budgets/dept/${editId}`, {
         method: "PUT",
-        body: { amount_cents: cents, force },
+        body: { amount_credits: value, force },
       });
       push("success", `${editName} budget updated.`);
       setEditId(null);
@@ -162,11 +162,11 @@ export function DepartmentsPage() {
       push("error", "Enter a department name.");
       return;
     }
-    let initialBudgetCents: number | null = null;
+    let initialBudgetCredits: number | null = null;
     if (newBudget.trim() !== "") {
-      initialBudgetCents = usdToCents(newBudget);
-      if (initialBudgetCents === null) {
-        push("error", "Enter a valid USD amount (max 2 decimals).");
+      initialBudgetCredits = parseCredits(newBudget);
+      if (initialBudgetCredits === null) {
+        push("error", "Enter a whole number of AI Credits.");
         return;
       }
     }
@@ -176,15 +176,15 @@ export function DepartmentsPage() {
         method: "POST",
         body: {
           name,
-          ...(initialBudgetCents !== null
-            ? { initial_budget_cents: initialBudgetCents }
+          ...(initialBudgetCredits !== null
+            ? { initial_budget_credits: initialBudgetCredits }
             : {}),
         },
       });
       push(
         "success",
-        initialBudgetCents !== null
-          ? `Department “${name}” created with a ${usd(initialBudgetCents)} monthly budget.`
+        initialBudgetCredits !== null
+          ? `Department “${name}” created with a ${credits(initialBudgetCredits)} monthly budget.`
           : `Department “${name}” created. Set a monthly budget from its row when needed.`,
       );
       setAddOpen(false);
@@ -290,12 +290,12 @@ export function DepartmentsPage() {
             </thead>
             <tbody>
               {overview.data!.departments.map((d) => {
-                const pct = usagePct(d.spent_cents, d.budget_cents);
+                const pct = usagePct(d.spent_credits, d.budget_credits);
                 return (
                   <tr key={d.department_id} className="hover:bg-surface-alt/50">
                     <Td className="font-medium">{d.name}</Td>
-                    <Td>{usd(d.budget_cents)}</Td>
-                    <Td>{usd(d.spent_cents)}</Td>
+                    <Td>{credits(d.budget_credits)}</Td>
+                    <Td>{credits(d.spent_credits)}</Td>
                     <Td>{d.members}</Td>
                     <Td>
                       <div className="flex items-center gap-2">
@@ -311,7 +311,7 @@ export function DepartmentsPage() {
                           onClick={() => {
                             setEditId(d.department_id);
                             setEditName(d.name);
-                            setAmount(centsToInput(d.budget_cents));
+                            setAmount(creditsToInput(d.budget_credits));
                           }}
                         >
                           Budget
@@ -348,11 +348,11 @@ export function DepartmentsPage() {
             </tbody>
           </Table>
         )}
-        {overview.data?.unassigned_cents != null ? (
+        {overview.data?.unassigned_credits != null ? (
           <p className="border-t border-border-subtle px-5 py-3 text-xs text-muted">
-            {overview.data.unassigned_cents >= 0
-              ? `${usd(overview.data.unassigned_cents)} of the organization budget remains unallocated.`
-              : `Department budgets add up to ${usd(-overview.data.unassigned_cents)} more than the organization budget.`}
+            {overview.data.unassigned_credits >= 0
+              ? `Unallocated in the organization budget: ${credits(overview.data.unassigned_credits)}.`
+              : `Department budgets add up to ${credits(-overview.data.unassigned_credits)} more than the organization budget.`}
           </p>
         ) : null}
       </Card>
@@ -362,7 +362,7 @@ export function DepartmentsPage() {
         open={editId !== null}
         onClose={() => setEditId(null)}
         title={`Edit budget — ${editName}`}
-        description="Limit in USD for the budget's current period. The control plane rejects budgets that would push department totals above the organization budget."
+        description="Limit in AI Credits for the budget's current period. The control plane rejects budgets that would push department totals above the organization budget."
         footer={
           <>
             <Button variant="ghost" size="sm" onClick={() => setEditId(null)}>
@@ -374,13 +374,13 @@ export function DepartmentsPage() {
           </>
         }
       >
-        <Field label="Limit (USD)" htmlFor="dept-budget">
+        <Field label="Limit (AI Credits)" htmlFor="dept-budget">
           <Input
             id="dept-budget"
             value={amount}
             onChange={(e) => setAmount(e.target.value)}
-            inputMode="decimal"
-            placeholder="4000.00"
+            inputMode="numeric"
+            placeholder="10000"
           />
         </Field>
       </Dialog>
@@ -423,13 +423,13 @@ export function DepartmentsPage() {
               maxLength={80}
             />
           </Field>
-          <Field label="Initial monthly budget (USD, optional)" htmlFor="dept-new-budget">
+          <Field label="Initial monthly budget (AI Credits, optional)" htmlFor="dept-new-budget">
             <Input
               id="dept-new-budget"
               value={newBudget}
               onChange={(e) => setNewBudget(e.target.value)}
-              inputMode="decimal"
-              placeholder="4000.00"
+              inputMode="numeric"
+              placeholder="10000"
             />
           </Field>
           <p className="text-xs leading-relaxed text-muted">

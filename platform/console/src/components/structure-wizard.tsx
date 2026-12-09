@@ -37,7 +37,7 @@ interface ProfileTemplateDto {
   name_es: string;
   description: string;
   description_es: string;
-  suggested_monthly_budget_usd: number;
+  suggested_monthly_budget_credits: number;
 }
 
 interface DepartmentListDto {

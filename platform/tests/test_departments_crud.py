@@ -75,11 +75,11 @@ def test_create_with_initial_budget_atomic(client, idp):
     created = _audit_count("department.created")
     budgeted = _audit_count("budget.updated")
 
-    resp = _create(client, alice, name=name, initial_budget_cents=50_000)
+    resp = _create(client, alice, name=name, initial_budget_credits=50_000)
     assert resp.status_code == 201, resp.text
     body = resp.json()
     assert body["name"] == name
-    assert body["budget_cents"] == 50_000
+    assert body["budget_credits"] == 50_000
 
     # Two real audit events: department.created + budget.updated.
     assert _audit_count("department.created") == created + 1
@@ -88,7 +88,7 @@ def test_create_with_initial_budget_atomic(client, idp):
     # The department lists in the overview WITH its budget.
     resp = client.get("/api/budgets/overview", headers=bearer_headers(alice))
     dept = next(d for d in resp.json()["departments"] if d["name"] == name)
-    assert dept["budget_cents"] == 50_000
+    assert dept["budget_credits"] == 50_000
     _cleanup(client, alice, body["department_id"])
 
 
@@ -96,12 +96,13 @@ def test_create_without_budget_matches_spec_012(client, idp):
     alice = mint(client, idp, "alice")
     resp = _create(client, alice)
     assert resp.status_code == 201, resp.text
+    assert "budget_credits" not in resp.json()
     assert "budget_cents" not in resp.json()
     dept_id = resp.json()["department_id"]
     resp = client.get("/api/budgets/overview", headers=bearer_headers(alice))
     dept = next(d for d in resp.json()["departments"]
                 if d["department_id"] == dept_id)
-    assert dept["budget_cents"] is None  # listed, budgetless (D-013-07)
+    assert dept["budget_credits"] is None  # listed, budgetless (D-013-07)
     _cleanup(client, alice, dept_id)
 
 
@@ -112,7 +113,7 @@ def test_create_budget_above_unallocated_rolls_back_everything(client, idp):
     name = f"Overflow-{_uuid.uuid4().hex[:6]}"
     created = _audit_count("department.created")
 
-    resp = _create(client, alice, name=name, initial_budget_cents=500_000)
+    resp = _create(client, alice, name=name, initial_budget_credits=500_000)
     assert resp.status_code == 422, resp.text
     assert "exceed the organization budget" in resp.json()["error"]["message"]
 
@@ -125,7 +126,7 @@ def test_create_budget_above_unallocated_rolls_back_everything(client, idp):
 def test_create_initial_budget_must_be_positive(client, idp):
     alice = mint(client, idp, "alice")
     for bad in (0, -100):
-        resp = _create(client, alice, initial_budget_cents=bad)
+        resp = _create(client, alice, initial_budget_credits=bad)
         assert resp.status_code == 422, resp.text
 
 

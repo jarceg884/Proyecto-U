@@ -18,8 +18,8 @@ def test_model_catalog_lists_models_with_pricing(client, idp):
     assert resp.status_code == 200
     models = resp.json()["models"]
     for m in models:
-        assert "input_price_cents_per_m" in m
-        assert "output_price_cents_per_m" in m
+        assert "input_price_credits_per_m" in m
+        assert "output_price_credits_per_m" in m
         assert "context_tokens" in m
         assert "max_output_tokens" in m
     # La fuente CENTRAL es la protegida por el AC: otras filas byok de
@@ -39,20 +39,20 @@ def test_model_catalog_lists_models_with_pricing(client, idp):
     assert "deepseek-v3" not in names
     by_name = central
     # Precios oficiales (peor caso P1/tier≥32K/reasoning), ¢/M USD.
-    assert float(by_name["glm-5.2"]["input_price_cents_per_m"]) == 140
-    assert float(by_name["glm-5.2"]["output_price_cents_per_m"]) == 440
-    assert float(by_name["glm-5.1"]["input_price_cents_per_m"]) == 107.8
-    assert float(by_name["deepseek-v4-flash"]["input_price_cents_per_m"]) == 13.5
+    assert float(by_name["glm-5.2"]["input_price_credits_per_m"]) == 140
+    assert float(by_name["glm-5.2"]["output_price_credits_per_m"]) == 440
+    assert float(by_name["glm-5.1"]["input_price_credits_per_m"]) == 107.8
+    assert float(by_name["deepseek-v4-flash"]["input_price_credits_per_m"]) == 13.5
     # deepseek-v4.1-flash-1017 (alta 2026-10-27): P1 30/120 ¢/M, 1M/384K
     # (price-maas-0002 + Model List intl, ambos actualizados 2026-10-27).
-    assert float(by_name["deepseek-v4.1-flash-1017"]["input_price_cents_per_m"]) == 30
-    assert float(by_name["deepseek-v4.1-flash-1017"]["output_price_cents_per_m"]) == 120
+    assert float(by_name["deepseek-v4.1-flash-1017"]["input_price_credits_per_m"]) == 30
+    assert float(by_name["deepseek-v4.1-flash-1017"]["output_price_credits_per_m"]) == 120
     assert by_name["deepseek-v4.1-flash-1017"]["context_tokens"] == 1_000_000
     assert by_name["deepseek-v4.1-flash-1017"]["max_output_tokens"] == 384_000
     # qwen3-32b RETIRADO upstream (404 ModelArts.81009 en vivo): stale,
     # precios/limites historicos conservados (migración 0026).
     assert by_name["qwen3-32b"]["status"] == "stale"
-    assert float(by_name["qwen3-32b"]["output_price_cents_per_m"]) == 269.5
+    assert float(by_name["qwen3-32b"]["output_price_credits_per_m"]) == 269.5
     # Límites documentados (Model List intl); qwen3-32b sin documentar → NULL.
     assert by_name["glm-5.2"]["context_tokens"] == 1_000_000
     assert by_name["glm-5.1"]["context_tokens"] == 198_000

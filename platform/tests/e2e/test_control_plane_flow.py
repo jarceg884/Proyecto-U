@@ -506,35 +506,35 @@ def test_05_budgets(client):
     admin = bearer_headers(_S["admin"])
 
     resp = client.put(f"/api/budgets/dept/{_S['dept_it']}",
-                      json={"amount_cents": 20000}, headers=admin)
+                      json={"amount_credits": 20000}, headers=admin)
     assert resp.status_code == 200, resp.text
     resp = client.put(f"/api/budgets/user/{_S['worker_user_id']}",
-                      json={"amount_cents": 5000}, headers=admin)
+                      json={"amount_credits": 5000}, headers=admin)
     assert resp.status_code == 200, resp.text
 
     # Σ usuarios ≤ depto
     resp = client.put(f"/api/budgets/user/{_S['worker_user_id']}",
-                      json={"amount_cents": 25000}, headers=admin)
+                      json={"amount_credits": 25000}, headers=admin)
     assert resp.status_code == 422, resp.text
     # Σ deptos ≤ org (org = 50000)
     resp = client.put(f"/api/budgets/dept/{_S['dept_it']}",
-                      json={"amount_cents": 60000}, headers=admin)
+                      json={"amount_credits": 60000}, headers=admin)
     assert resp.status_code == 422, resp.text
 
     resp = client.get("/api/budgets/overview", headers=admin)
     assert resp.status_code == 200
     overview = resp.json()
-    assert overview["organization"]["budget_cents"] == 50000
+    assert overview["organization"]["budget_credits"] == 50000
     it = next(d for d in overview["departments"]
               if d["department_id"] == _S["dept_it"])
-    assert it["budget_cents"] == 20000
+    assert it["budget_credits"] == 20000
 
     # El obrero ve su propio estado
     resp = client.get("/api/budgets/me",
                       headers=bearer_headers(_S["worker"]))
     assert resp.status_code == 200
     me = resp.json()
-    assert me["user"]["budget_cents"] == 5000
+    assert me["user"]["budget_credits"] == 5000
     assert me["cutoff"] is False
 
 
@@ -559,7 +559,8 @@ def test_06_model_usage(client, admin_conn, litellm_fake):
     assert resp.status_code == 201, resp.text
     key_body = resp.json()
     assert key_body["key"].startswith("sk-fake-")
-    assert key_body["max_budget_usd"] == 50.0  # presupuesto user $50
+    assert "max_budget_usd" not in key_body  # spec 047: the organization never sees USD
+    assert key_body["max_budget_credits"] == 5000.0  # user budget: 5,000 credits
     _S["key"] = key_body["key"]
     _S["key_id"] = key_body["key_id"]
 
@@ -609,7 +610,7 @@ def test_07_spend_cutoff_and_recovery(client, admin_conn, litellm_fake):
     # D-GOV-17: spent llega como Decimal (milli-centavo); el API exige
     # amount_cents entero → coerción (el gasto del doble es entero).
     resp = client.put(f"/api/budgets/user/{_S['worker_user_id']}",
-                      json={"amount_cents": max(1, int(spent) - int(per_call)),
+                      json={"amount_credits": max(1, int(spent) - int(per_call)),
                             "force": True},
                       headers=admin)
     assert resp.status_code == 200, resp.text
@@ -644,7 +645,7 @@ def test_07_spend_cutoff_and_recovery(client, admin_conn, litellm_fake):
     # Recuperación: subir el presupuesto desbloquea la key
     # (Σ usuarios ≤ depto: 15000 ≤ 20000 — force NO salta la validación de suma)
     resp = client.put(f"/api/budgets/user/{_S['worker_user_id']}",
-                      json={"amount_cents": 15000, "force": True},
+                      json={"amount_credits": 15000, "force": True},
                       headers=admin)
     assert resp.status_code == 200
     _worker_run(litellm_fake)

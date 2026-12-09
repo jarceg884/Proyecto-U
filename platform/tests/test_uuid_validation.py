@@ -43,7 +43,7 @@ def test_repro_put_dept_budget_malformed_uuid(client, idp):
     """El repro real de la spec 021: id no-UUID → 422 (antes: 500)."""
     alice = mint(client, idp, "alice")
     resp = client.put(f"/api/budgets/dept/{BAD}",
-                      json={"amount_cents": 100},
+                      json={"amount_credits": 100},
                       headers=bearer_headers(alice))
     _assert_422(resp)
     assert "UUID" in resp.json()["error"]["message"]
@@ -56,7 +56,7 @@ def test_nonexistent_uuid_still_404(client, idp):
     """Un UUID válido pero inexistente → 404 (el 422 es SOLO de formato)."""
     alice = mint(client, idp, "alice")
     resp = client.put(f"/api/budgets/dept/{uuid.uuid4()}",
-                      json={"amount_cents": 100},
+                      json={"amount_credits": 100},
                       headers=bearer_headers(alice))
     assert resp.status_code == 404, resp.text
     assert resp.json()["error"]["reason"] == "not_found"
@@ -67,8 +67,8 @@ def test_nonexistent_uuid_still_404(client, idp):
 # ============================================================================
 # (method, path, json, usuario)
 PATH_CASES = [
-    ("PUT", f"/api/budgets/dept/{BAD}", {"amount_cents": 100}, "alice"),
-    ("PUT", f"/api/budgets/user/{BAD}", {"amount_cents": 100}, "alice"),
+    ("PUT", f"/api/budgets/dept/{BAD}", {"amount_credits": 100}, "alice"),
+    ("PUT", f"/api/budgets/user/{BAD}", {"amount_credits": 100}, "alice"),
     ("PUT", f"/api/policies/dept/{BAD}",
      {"key": "session_timeout_minutes", "value": 30}, "alice"),
     ("PUT", f"/api/policies/user/{BAD}",
@@ -205,19 +205,19 @@ def test_uuid_canonicalization(client, idp):
     # Autocontenido: refresca el budget de org primero para que el check
     # Σ dept ≤ org no falle por estado dejado por suites anteriores.
     resp = client.put("/api/budgets/org",
-                      json={"amount_cents": 2_000_000},
+                      json={"amount_credits": 2_000_000},
                       headers=bearer_headers(alice))
     assert resp.status_code == 200, resp.text
     undashed = DEPT_A1.replace("-", "")
     for variant in (DEPT_A1.upper(), undashed):
         resp = client.put(f"/api/budgets/dept/{variant}",
-                          json={"amount_cents": 400000},
+                          json={"amount_credits": 400000},
                           headers=bearer_headers(alice))
         assert resp.status_code == 200, (variant, resp.text)
         assert resp.json()["department_id"] == DEPT_A1
     # Limpieza: devolver el budget de org al valor del seed (1M) para no
     # afectar a suites posteriores que calculan contra lo no asignado.
     resp = client.put("/api/budgets/org",
-                      json={"amount_cents": 1_000_000, "force": True},
+                      json={"amount_credits": 1_000_000, "force": True},
                       headers=bearer_headers(alice))
     assert resp.status_code == 200, resp.text

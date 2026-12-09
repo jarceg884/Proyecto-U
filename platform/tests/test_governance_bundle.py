@@ -210,7 +210,9 @@ def test_ac_goh_002_payload_matches_contract(client, idp):
         assert isinstance(payload[list_claim], list)
     budget = payload["budget"]
     for level in ("user", "dept", "org"):
-        assert isinstance(budget[level]["remaining_cents"], int)
+        # Spec 047 (D-047-08): the device only ever learns AI Credits.
+        assert isinstance(budget[level]["remaining_credits"], (int, float))
+        assert "remaining_cents" not in budget[level]
         assert isinstance(budget[level]["cutoff"], bool)
     assert payload["iss"] == POLICY_JWS_ISSUER
     assert payload["jti"]
@@ -252,9 +254,9 @@ class _Signer:
             "allowed_connectors": ["vmware"],
             "approved_models": ["glm-5.2"],
             "budget": {
-                "user": {"remaining_cents": 4200, "cutoff": False},
-                "dept": {"remaining_cents": 150000, "cutoff": False},
-                "org": {"remaining_cents": 9800000, "cutoff": False},
+                "user": {"remaining_credits": 4200, "cutoff": False},
+                "dept": {"remaining_credits": 150000, "cutoff": False},
+                "org": {"remaining_credits": 9800000, "cutoff": False},
             },
             "offline_grace_minutes": 60,
             "unbind_mode": "readonly",
@@ -471,7 +473,8 @@ def test_ac_goh_008_status_with_bundle(tag, real_api, tmp_path, monkeypatch, pin
     out = tag._handle_governance_status()
     assert "NORMAL" in out
     assert "Policy version" in out
-    assert "$" in out  # presupuesto por nivel en USD
+    assert "AI Credits" in out  # spec 047: budget per level in AI Credits
+    assert "$" not in out and "USD" not in out
     assert "glm-5.2" in out  # modelo aprobado real del seed
     assert "governance_status" in out  # allowed_tools del default del proveedor
     assert "min" in out  # gracia restante
@@ -538,7 +541,7 @@ def test_stale_cutoff_wakes_the_syncer_and_is_not_asserted_to_the_model(tag, tmp
     OFF" while the gateway was already answering. A turn that runs on a cut-off snapshot proves it
     stale (the gateway refuses a cut-off key): the plugin wakes the syncer through the «Sync policy»
     request file and tells the model access was restored. Budgets read as an employee should: no
-    own budget = "no limit"; a budget lowered below its spend = $0.00, never negative."""
+    own budget = "no limit"; a budget lowered below its spend = 0 AI Credits, never negative."""
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     snapshot = {
         "mode": "normal", "reason": "", "last_sync_at": time.time(), "last_sync_error": None,
@@ -546,9 +549,9 @@ def test_stale_cutoff_wakes_the_syncer_and_is_not_asserted_to_the_model(tag, tmp
         "bundle": {
             "policy_version": 38, "approved_models": ["m"], "allowed_tools": [],
             "budget": {
-                "user": {"remaining_cents": None, "cutoff": False},
-                "dept": {"remaining_cents": -90, "cutoff": True},
-                "org": {"remaining_cents": 710.195, "cutoff": False},
+                "user": {"remaining_credits": None, "cutoff": False},
+                "dept": {"remaining_credits": -90, "cutoff": True},
+                "org": {"remaining_credits": 7100.5, "cutoff": False},
             },
         },
     }
@@ -562,7 +565,8 @@ def test_stale_cutoff_wakes_the_syncer_and_is_not_asserted_to_the_model(tag, tmp
     assert tag.bundle_client.sync_requested_at() == 0.0
 
     ctx = tag._on_pre_llm_call()["context"]
-    assert "user: no limit, dept: $0.00 (CUTOFF), org: $7.10 (ok)" in ctx
+    assert "user: no limit, dept: 0 AI Credits (CUTOFF), org: 7,100.5 AI Credits (ok)" in ctx
+    assert "$" not in ctx and "USD" not in ctx  # spec 047: never a currency
     assert "reached the model, so access has been restored" in ctx
     assert "spending is CUT OFF at" not in ctx  # what the model used to repeat to the user
     requested = tag.bundle_client.sync_requested_at()
@@ -573,7 +577,7 @@ def test_stale_cutoff_wakes_the_syncer_and_is_not_asserted_to_the_model(tag, tmp
     assert tag.bundle_client.sync_requested_at() == requested
 
     # A normal snapshot asks for nothing.
-    snapshot["bundle"]["budget"]["dept"] = {"remaining_cents": 710, "cutoff": False}
+    snapshot["bundle"]["budget"]["dept"] = {"remaining_credits": 710, "cutoff": False}
     monkeypatch.setattr(tag, "_last_stale_cutoff_sync", float("-inf"))
     assert "restored" not in tag._on_pre_llm_call()["context"]
     assert tag.bundle_client.sync_requested_at() == requested

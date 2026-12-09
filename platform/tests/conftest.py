@@ -259,6 +259,11 @@ def env(idp, litellm_fake):
     os.environ["TRUST_LOGIN_LOCKOUT_MAX_SECONDS"] = "86400"
     os.environ["TRUST_LITELLM_BASE_URL"] = litellm_fake.base_url
     os.environ["TRUST_LITELLM_MASTER_KEY"] = "sk-master-test"
+    # Spec 047 (D-047-11): the pre-credits suites run at 100 AI Credits per USD,
+    # so 1 credit == 1 cent and their budget arithmetic reads unchanged through
+    # the organization's credits API. tests/test_ai_credits.py pins the real
+    # default (50: 1,000 credits = $20) and checks the conversion itself.
+    os.environ["TRUST_AI_CREDITS_PER_USD"] = "100"
     # Spec 023 (download bundle): the API packages the plugin from this tree
     # (in the container the Dockerfile copies it to /opt/trust-agent/...).
     os.environ["TRUST_HERMES_PLUGIN_DIR"] = os.path.join(

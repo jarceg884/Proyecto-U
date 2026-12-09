@@ -5,6 +5,7 @@ no secrets in the repo). Missing critical settings refuse to boot.
 """
 from functools import lru_cache
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -206,6 +207,13 @@ class Settings(BaseSettings):
     # Dockerfile copies it to /opt/trust-agent/hermes-plugins; on a bare-metal
     # dev run point it at the repo tree.
     hermes_plugin_dir: str = "/opt/trust-agent/hermes-plugins/trust-agent-governance"
+
+    # --- AI Credits (spec 047, D-047-01) -----------------------------------------
+    # The only money unit organizations see. Credits per USD of BILLED spend
+    # (after the tenant margin): 50 → 1,000 AI Credits = $20.00. USD cents stay
+    # the accounting and enforcement unit; changing this re-expresses every
+    # organization's figures, so it is an operator decision (env + restart).
+    ai_credits_per_usd: float = Field(default=50.0, gt=0)
 
 
 @lru_cache

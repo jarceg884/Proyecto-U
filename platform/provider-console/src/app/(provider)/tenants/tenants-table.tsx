@@ -2,12 +2,12 @@
 
 /**
  * Tabla de tenants (spec 014 REQ-PC-011, AC-PC-011): nombre, estado (badge),
- * realm KC, usuarios, presupuesto org (USD), gasto del período (USD) y fecha
+ * realm KC, usuarios, presupuesto org y gasto del período (USD + AI Credits, spec 047) y fecha
  * de creación — datos reales del control plane.
  */
 import Link from "next/link";
 import type { TenantListItem } from "@/lib/types";
-import { usd, dateTime, usagePct } from "@/lib/format";
+import { credits, usd, dateTime, usagePct } from "@/lib/format";
 import {
   Badge,
   Card,
@@ -89,9 +89,12 @@ export function TenantsTable({ tenants }: { tenants: TenantListItem[] }) {
                 </Td>
                 <Td className="text-right tabular-nums">
                   {usd(t.org_budget_cents)}
+                  {/* Spec 047: what the organization sees. */}
+                  <p className="mt-0.5 text-xs text-faint">{credits(t.org_budget_credits)}</p>
                 </Td>
                 <Td className="text-right">
                   <p className="tabular-nums">{usd(t.spent_cents_period)}</p>
+                  <p className="text-xs text-faint tabular-nums">{credits(t.spent_credits_period)}</p>
                   <div className="mt-1 w-24 md:ml-auto">
                     <Progress
                       pct={pct}

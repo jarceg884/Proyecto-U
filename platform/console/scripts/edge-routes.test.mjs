@@ -9,7 +9,9 @@ import {
   clientAddress,
   isDeviceApiRoute,
   isDownloadRoute,
+  isGatewayInternalApiPath,
   isLlmRoute,
+  RESPONSE_HEADERS,
 } from "../src/lib/edge-routes.ts";
 
 const require = createRequire(import.meta.url);
@@ -181,6 +183,36 @@ describe("edge-client-address preload", () => {
       assert.equal(seen, "127.0.0.1");
     } finally {
       server.close();
+    }
+  });
+});
+
+describe("response headers (spec 047)", () => {
+  it("never relays the gateway's spend or cost headers to a device", () => {
+    // LiteLLM answers with x-litellm-response-cost, x-litellm-key-spend… in USD;
+    // an organization only ever sees AI Credits (D-047-10).
+    for (const name of RESPONSE_HEADERS) {
+      assert.ok(!/litellm|cost|spend|budget/i.test(name), `${name} must not be relayed`);
+    }
+  });
+});
+
+describe("gateway-internal routes (spec 047)", () => {
+  it("never lets the console proxy serve the USD cost map", () => {
+    for (const path of [
+      "/api/models/cost-map",
+      "/api/models/cost-map/",
+      "/api//models//cost-map",
+      "/api/models/Cost-Map",
+      "/api/models/cost%2Dmap",
+    ]) {
+      assert.equal(isGatewayInternalApiPath(path), true, path);
+    }
+  });
+
+  it("leaves the organization's own model routes alone", () => {
+    for (const path of ["/api/models", "/api/models/access", "/api/models/keys/me", "/api/models/cost-map-help"]) {
+      assert.equal(isGatewayInternalApiPath(path), false, path);
     }
   });
 });

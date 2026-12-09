@@ -5,7 +5,7 @@
  * (platform/app/…). Las respuestas del control plane son dicts sin
  * response_model, por lo que la derivación es manual y se verifica contra el
  * código en el converge. Snapshot de referencia: openapi.json (57 rutas,
- * volcado con scripts/dump_openapi.py). Montos en centavos USD (D-AC-08).
+ * volcado con scripts/dump_openapi.py). Montos de la organización en AI Credits (spec 047).
  */
 
 // --- /api/me (auth/router.py whoami) ----------------------------------------
@@ -51,9 +51,9 @@ export interface RegisterResult {
 
 export interface BudgetLevel {
   level: "user" | "dept" | "org";
-  budget_cents: number | null;
-  spent_cents: number;
-  remaining_cents: number | null;
+  budget_credits: number | null;
+  spent_credits: number;
+  remaining_credits: number | null;
   period: string;
   cutoff: boolean;
 }
@@ -71,25 +71,25 @@ export interface BudgetStatus {
 export interface BudgetOverview {
   organization: BudgetLevel;
   departments: DepartmentBudget[];
-  dept_budgets_total_cents: number;
-  unassigned_cents: number | null;
+  dept_budgets_total_credits: number;
+  unassigned_credits: number | null;
 }
 
 export interface DepartmentBudget {
   department_id: string;
   name: string;
   /** null until PUT /api/budgets/dept/{id} assigns one (spec 013 D-013-07). */
-  budget_cents: number | null;
+  budget_credits: number | null;
   /** The budget's period (daily | weekly | monthly); null without a budget. */
   period?: string | null;
   /** Spend of the budget's window; this month's spend when there is no budget. */
-  spent_cents: number;
+  spent_credits: number;
   members: number;
   /** Per-user budgets nested under the department (t_6b40c758, QA F3):
    *  the read path for PUT /api/budgets/user/{id} editing in the console. */
   users: DepartmentUserBudget[];
   /** Σ active user budgets of the department (REQ-BUD-003). */
-  user_budgets_total_cents: number;
+  user_budgets_total_credits: number;
 }
 
 export interface DepartmentUserBudget {
@@ -97,11 +97,11 @@ export interface DepartmentUserBudget {
   email: string;
   display_name: string | null;
   /** null until PUT /api/budgets/user/{id} assigns one. */
-  budget_cents: number | null;
+  budget_credits: number | null;
   /** The budget's period (daily | weekly | monthly); null without a budget. */
   period?: string | null;
   /** Spend of the budget's window; this month's spend when there is no budget. */
-  spent_cents: number;
+  spent_credits: number;
 }
 
 /** GET /api/budgets/history (budgets.history, spec 013 D-013-03):
@@ -113,28 +113,28 @@ export interface BudgetHistory {
 export interface BudgetHistoryPeriod {
   period_start: string;
   period_end: string;
-  organization: { budget_cents: number | null; spent_cents: number } | null;
+  organization: { budget_credits: number | null; spent_credits: number } | null;
   departments: {
     department_id: string;
     name: string | null;
-    budget_cents: number | null;
-    spent_cents: number;
+    budget_credits: number | null;
+    spent_credits: number;
   }[];
   users: {
     user_id: string;
     display_name: string | null;
     department_id: string | null;
-    budget_cents: number | null;
-    spent_cents: number;
+    budget_credits: number | null;
+    spent_credits: number;
   }[];
-  by_model: { model_name: string; spent_cents: number }[];
+  by_model: { model_name: string; spent_credits: number }[];
 }
 
 /** PUT /api/budgets/{org|dept/{id}|user/{id}} (budgets.set_*_budget). */
 export interface BudgetUpsertResult {
   level: "org" | "dept" | "user";
   department_id?: string;
-  amount_cents: number;
+  amount_credits: number;
   period: string;
   soft_threshold_pct?: number;
   budget_id?: string;
@@ -343,9 +343,9 @@ export interface ModelCatalogEntry {
   provider: string;
   context_tokens: number | null; // MaaS Model List; null = not documented
   max_output_tokens: number | null;
-  input_price_cents_per_m: number;
-  output_price_cents_per_m: number;
-  cache_read_price_cents_per_m: number | null;
+  input_price_credits_per_m: number;
+  output_price_credits_per_m: number;
+  cache_read_price_credits_per_m: number | null;
   status: string;
 }
 
@@ -389,9 +389,9 @@ export interface AccessModelRow {
   provider: string;
   context_tokens: number | null; // MaaS Model List; null = not documented
   max_output_tokens: number | null;
-  input_price_cents_per_m: number;
-  output_price_cents_per_m: number;
-  cache_read_price_cents_per_m: number | null;
+  input_price_credits_per_m: number;
+  output_price_credits_per_m: number;
+  cache_read_price_credits_per_m: number | null;
   catalog_status: string; // available | deprecated | stale | removed (spec 032)
   approvals: ModelApproval[];
   // Spec 032 (D-032-06): every connected API contributes its models —
@@ -693,7 +693,7 @@ export interface AuditEvent {
   target_type: string | null;
   target_id: string | null;
   device_id: string | null;
-  cost_cents: number | null;
+  cost_credits: number | null;
   payload: Record<string, unknown> | null;
   hash_prev: string | null;
   hash: string | null;
@@ -860,8 +860,7 @@ export interface UsageUserRow {
   requests: number;
   tokens_in: number;
   tokens_out: number;
-  cost_base_cents: number;
-  cost_billed_cents: number;
+  cost_billed_credits: number;
   central_requests: number;
   byok_requests: number;
   models: UsageModelBreakdown[];
@@ -871,7 +870,7 @@ export interface UsageModelBreakdown {
   model_name: string;
   mode: "central" | "byok";
   requests: number;
-  cost_billed_cents: number;
+  cost_billed_credits: number;
 }
 
 export interface UsageSummary {
@@ -882,8 +881,7 @@ export interface UsageSummary {
     requests: number;
     tokens_in: number;
     tokens_out: number;
-    cost_base_cents: number;
-    cost_billed_cents: number;
+    cost_billed_credits: number;
   };
   users: UsageUserRow[];
 }
@@ -900,8 +898,7 @@ export interface UsageRequestRow {
   mode: "central" | "byok";
   tokens_in: number;
   tokens_out: number;
-  cost_base_cents: number;
-  cost_billed_cents: number;
+  cost_billed_credits: number;
 }
 
 export interface UsageRequestsPage {

@@ -93,6 +93,19 @@ function En({ locale }: { locale: SiteLocale }) {
       </P>
       <CodeBlock code={MODELS} locale={locale} />
 
+      <H2 id="ai-credits">AI Credits rate</H2>
+      <P>
+        Organizations see budgets, usage, exports and prices only in AI Credits; the Provider
+        Console shows USD next to the credits. Set how many credits one billed US dollar is worth
+        with <Code>TRUST_AI_CREDITS_PER_USD</Code> in your <Code>.env</Code> —{" "}
+        <Code>.env.example</Code> documents the default. Your margin is part of the billed
+        amount; bring-your-own-key models have none.
+      </P>
+      <Callout>
+        Accounting stays in USD cents, so changing the rate re-expresses every organization&apos;s
+        figures at once. Pick it before you open the platform to customers.
+      </Callout>
+
       <H2 id="network">Network and TLS</H2>
       <UL>
         <li>
@@ -175,6 +188,19 @@ function Es({ locale }: { locale: SiteLocale }) {
         levanta el proxy LiteLLM real con el endpoint y la clave de tu proveedor:
       </P>
       <CodeBlock code={MODELS} locale={locale} />
+
+      <H2 id="ai-credits">Tasa de AI Credits</H2>
+      <P>
+        Las organizaciones ven presupuestos, uso, exportaciones y precios solo en AI Credits; el
+        Provider Console muestra USD junto a los créditos. Define cuántos créditos vale un dólar
+        facturado con <Code>TRUST_AI_CREDITS_PER_USD</Code> en tu <Code>.env</Code>;{" "}
+        <Code>.env.example</Code> documenta el valor por defecto. Tu margen forma parte del monto
+        facturado; los modelos con clave propia no llevan margen.
+      </P>
+      <Callout>
+        La contabilidad sigue en centavos de USD, así que cambiar la tasa re-expresa a la vez las
+        cifras de todas las organizaciones. Elígela antes de abrir la plataforma a clientes.
+      </Callout>
 
       <H2 id="network">Red y TLS</H2>
       <UL>

@@ -4,10 +4,11 @@ Spec 017 (roles & access): role assign/revoke + departments list."""
 from typing import Literal
 
 from fastapi import APIRouter, Depends, File, Form, Response, UploadFile
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import text
 from sqlalchemy.engine import Connection
 
+from .. import credits
 from ..audit import service as audit
 from ..auth.service import Principal, get_principal, get_tx, require_mfa
 from ..errors import conflict, not_found, optional_uuid, permission_denied, require_uuid
@@ -361,11 +362,14 @@ def get_branding_asset(
 # --- Departments (REQ-ORG-121 + spec 016 CRUD) -----------------------------------
 
 class DepartmentBody(BaseModel):
+    # Spec 047 (D-047-04): amounts from an organization come in AI Credits.
+    model_config = ConfigDict(extra="forbid")
+
     name: str
     profile_template: str | None = None
     # D-16-01: optional initial monthly budget — department + budget are
     # created atomically; invalid budget rolls back the whole create.
-    initial_budget_cents: int | None = Field(default=None, gt=0)
+    initial_budget_credits: int | None = Field(default=None, gt=0)
 
 
 class DepartmentRenameBody(BaseModel):
@@ -383,7 +387,10 @@ def create_department(
     return departments.create_department(
         conn, principal, name=body.name,
         profile_template=body.profile_template,
-        initial_budget_cents=body.initial_budget_cents,
+        initial_budget_cents=(
+            credits.cents_from_credits(body.initial_budget_credits)
+            if body.initial_budget_credits is not None else None
+        ),
     )
 
 

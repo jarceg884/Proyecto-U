@@ -42,9 +42,25 @@ function En() {
         </li>
       </UL>
 
+      <H2 id="ai-credits">AI Credits</H2>
+      <P>
+        Everything your organization uses is measured in <B>AI Credits</B>. Budgets, usage,
+        exports and model prices are all in credits — the console and the desktop app never show
+        a currency. <B>Models</B> shows what each model costs in credits per million tokens, and
+        your provider decides what a credit costs.
+      </P>
+      <UL>
+        <li>A request is charged in credits for the tokens it reads and writes.</li>
+        <li>
+          If you add your own AI provider, you declare its prices in credits per million tokens,
+          so your own models count against the same budgets.
+        </li>
+      </UL>
+
       <H2 id="budgets">Budgets</H2>
       <P>
-        Budgets are set in USD in <B>Budgets</B>, at three levels that nest inside each other:
+        Budgets are set in whole AI Credits in <B>Budgets</B>, at three levels that nest inside
+        each other:
       </P>
       <DocTable
         head={["Level", "Rule"]}
@@ -104,9 +120,25 @@ function Es() {
         </li>
       </UL>
 
+      <H2 id="ai-credits">AI Credits</H2>
+      <P>
+        Todo lo que usa tu organización se mide en <B>AI Credits</B>. Presupuestos, uso,
+        exportaciones y precios de los modelos están en créditos: la consola y la app de escritorio
+        nunca muestran una moneda. En <B>Models</B> ves cuánto cuesta cada modelo en créditos por
+        millón de tokens, y tu proveedor decide cuánto cuesta un crédito.
+      </P>
+      <UL>
+        <li>Cada solicitud se cobra en créditos según los tokens que lee y escribe.</li>
+        <li>
+          Si agregas tu propio proveedor de IA, declaras sus precios en créditos por millón de
+          tokens, y tus modelos cuentan contra los mismos presupuestos.
+        </li>
+      </UL>
+
       <H2 id="budgets">Presupuestos</H2>
       <P>
-        Los presupuestos se fijan en USD en <B>Budgets</B>, en tres niveles que se anidan:
+        Los presupuestos se fijan en AI Credits enteros en <B>Budgets</B>, en tres niveles que se
+        anidan:
       </P>
       <DocTable
         head={["Nivel", "Regla"]}

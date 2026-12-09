@@ -89,7 +89,7 @@ def test_filters_and_pagination(client, idp, seeded):
     ]  # ORDER BY id DESC
     item = body["items"][0]
     for key in ("id", "seq", "ts", "actor_role", "actor_id", "action",
-                "target_type", "target_id", "device_id", "cost_cents",
+                "target_type", "target_id", "device_id", "cost_credits",
                 "payload", "hash_prev", "hash"):
         assert key in item, key
     assert len(item["hash"]) == 64 and len(item["hash_prev"]) == 64
@@ -105,7 +105,7 @@ def test_filters_and_pagination(client, idp, seeded):
     r = _get(client, headers, {"action": "device.enrolled", "device_id": DEVICE_CAROL})
     assert r["total"] == 1 and r["items"][0]["device_id"] == DEVICE_CAROL
     r = _get(client, headers, {"target_type": "budget", "q": "aq-"})
-    assert r["total"] == 1 and r["items"][0]["cost_cents"] == 1234
+    assert r["total"] == 1 and r["items"][0]["cost_credits"] == 1234
     # department filter: only events whose actor belongs to that department
     r = _get(client, headers, {"department_id": DEPT_A2, "q": "aq-"})
     assert r["total"] == 1 and r["items"][0]["payload"]["tag"] == "aq-beta"

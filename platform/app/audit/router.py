@@ -17,6 +17,7 @@ from pydantic import BaseModel
 from sqlalchemy import text
 from sqlalchemy.engine import Connection
 
+from .. import credits
 from ..auth.rbac import dept_scope, require_permission, require_role
 from ..auth.service import Principal, get_tx, require_mfa
 from ..errors import optional_uuid, validation_failed
@@ -91,8 +92,10 @@ def export(
         **filters,
     )
     if format == "json":
-        return JSONResponse(content=items)
-    csv_text = service.rows_to_csv(items)
+        return JSONResponse(content=items)  # credits via the middleware (spec 047)
+    # Spec 047 (D-047-05): the organization's CSV carries AI Credits. Hashes
+    # are those of the stored records; the chain is verified server-side.
+    csv_text = service.rows_to_csv(credits.tenant_view(items))
     return Response(
         content=csv_text,
         media_type="text/csv",
