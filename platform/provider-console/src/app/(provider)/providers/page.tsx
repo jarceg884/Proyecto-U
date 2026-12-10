@@ -26,6 +26,7 @@ export default async function ModelProvidersPage() {
   let providers: ModelProviderListResponse["providers"] = [];
   let tenants: { id: string; slug: string; name: string; status: string }[] = [];
   let byokPolicy: ByokPolicyEntry[] = [];
+  let creditsPerUsd: number | null = null;
   let error: { status: number; reason: string; message: string } | null = null;
   try {
     const [list, tenantList, byokRes] = await Promise.all([
@@ -48,6 +49,8 @@ export default async function ModelProvidersPage() {
       status: t.status,
     }));
     byokPolicy = byokRes.tenants;
+    // Spec 047: AI Credits rate, to show catalog prices in both units.
+    creditsPerUsd = tenantList.ai_credits?.credits_per_usd ?? null;
   } catch (cause) {
     if (cause instanceof ApiError && cause.status === 401) redirect("/login");
     error =
@@ -69,6 +72,7 @@ export default async function ModelProvidersPage() {
       initialProviders={providers}
       tenants={tenants}
       byokPolicy={byokPolicy}
+      creditsPerUsd={creditsPerUsd}
       error={error}
     />
   );

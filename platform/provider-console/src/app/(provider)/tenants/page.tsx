@@ -11,6 +11,7 @@ import type { TenantListResponse } from "@/lib/types";
 import { Badge, Button, ErrorState, PageHeader } from "@/components/ui";
 import { IconPlus } from "@/components/icons";
 import { AiCreditsCard } from "./ai-credits-card";
+import { ConsumptionSummary } from "./consumption-summary";
 import { TenantsTable } from "./tenants-table";
 
 const STATUS_FILTERS = [
@@ -86,6 +87,9 @@ export default async function TenantsPage({
       />
 
       <AiCreditsCard rate={payload?.ai_credits} />
+
+      {/* Spec 047: what the organizations consumed this period, USD + AI Credits. */}
+      {payload ? <ConsumptionSummary tenants={payload.tenants} /> : null}
 
       {/* Filtro por estado (spec 026 REQ-SS-006) */}
       <div className="mb-4 flex flex-wrap items-center gap-2">

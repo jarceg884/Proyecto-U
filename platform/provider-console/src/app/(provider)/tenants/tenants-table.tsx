@@ -7,7 +7,8 @@
  */
 import Link from "next/link";
 import type { TenantListItem } from "@/lib/types";
-import { credits, usd, dateTime, usagePct } from "@/lib/format";
+import { dateTime, usagePct } from "@/lib/format";
+import { DualAmount } from "@/components/dual-amount";
 import {
   Badge,
   Card,
@@ -56,7 +57,7 @@ export function TenantsTable({ tenants }: { tenants: TenantListItem[] }) {
             <Th className="text-right">Users</Th>
             <Th className="text-right">Departments</Th>
             <Th className="text-right">Org budget</Th>
-            <Th className="text-right">Spend (period)</Th>
+            <Th className="text-right">Consumption (period)</Th>
             <Th>Created</Th>
             <Th />
           </tr>
@@ -79,7 +80,7 @@ export function TenantsTable({ tenants }: { tenants: TenantListItem[] }) {
                   <StatusBadge status={t.status} />
                 </Td>
                 <Td>
-                  <span className="font-mono text-xs text-muted">
+                  <span className="whitespace-nowrap font-mono text-xs text-muted">
                     {t.oidc_realm}
                   </span>
                 </Td>
@@ -87,14 +88,12 @@ export function TenantsTable({ tenants }: { tenants: TenantListItem[] }) {
                 <Td className="text-right tabular-nums">
                   {t.counts.departments}
                 </Td>
-                <Td className="text-right tabular-nums">
-                  {usd(t.org_budget_cents)}
-                  {/* Spec 047: what the organization sees. */}
-                  <p className="mt-0.5 text-xs text-faint">{credits(t.org_budget_credits)}</p>
+                <Td className="text-right">
+                  {/* Spec 047: USD billed + the AI Credits the organization sees. */}
+                  <DualAmount cents={t.org_budget_cents} creditsValue={t.org_budget_credits} />
                 </Td>
                 <Td className="text-right">
-                  <p className="tabular-nums">{usd(t.spent_cents_period)}</p>
-                  <p className="text-xs text-faint tabular-nums">{credits(t.spent_credits_period)}</p>
+                  <DualAmount cents={t.spent_cents_period} creditsValue={t.spent_credits_period} />
                   <div className="mt-1 w-24 md:ml-auto">
                     <Progress
                       pct={pct}
@@ -108,7 +107,7 @@ export function TenantsTable({ tenants }: { tenants: TenantListItem[] }) {
                 <Td>
                   <Link
                     href={`/tenants/${t.slug}`}
-                    className="text-xs font-medium text-accent hover:text-accent-hover"
+                    className="whitespace-nowrap text-xs font-medium text-accent hover:text-accent-hover"
                   >
                     View →
                   </Link>
