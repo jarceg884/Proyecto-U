@@ -15,16 +15,26 @@ export function usd(cents: number | null | undefined): string {
 
 const CREDIT_FORMAT = new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 });
 
-/** Spec 047: AI Credits as the organization sees them ("25,000 credits"). */
+/** Spec 047: AI Credits ("25,000 AI Credits"). The organization reads only this unit; the
+ *  provider reads it next to USD everywhere (D-047-09). */
 export function credits(value: number | null | undefined): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return "—";
-  return `${CREDIT_FORMAT.format(value)} ${value === 1 ? "credit" : "credits"}`;
+  return `${CREDIT_FORMAT.format(value)} ${value === 1 ? "AI Credit" : "AI Credits"}`;
 }
 
 /** USD amount → AI Credits with the platform rate (live previews). */
 export function usdToCredits(usd: number, creditsPerUsd: number | null | undefined): number | null {
   if (!creditsPerUsd || !Number.isFinite(usd)) return null;
   return Math.round(usd * creditsPerUsd * 100) / 100;
+}
+
+/** USD cents → AI Credits with the platform rate. */
+export function centsToCredits(
+  cents: number | null | undefined,
+  creditsPerUsd: number | null | undefined,
+): number | null {
+  if (cents === null || cents === undefined || !Number.isFinite(cents)) return null;
+  return usdToCredits(cents / 100, creditsPerUsd);
 }
 
 /** Centavos → "$1,234.56 / M tokens" para precios por millón. */

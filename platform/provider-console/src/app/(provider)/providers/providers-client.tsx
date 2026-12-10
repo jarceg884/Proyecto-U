@@ -38,6 +38,7 @@ import {
   useToast,
 } from "@/components/ui";
 import { IconModels, IconPlus, IconRefresh } from "@/components/icons";
+import { centsToCredits, credits, usdPerMillion } from "@/lib/format";
 
 interface TenantOption {
   id: string;
@@ -183,11 +184,14 @@ export function ProvidersClient({
   initialProviders,
   tenants,
   byokPolicy: initialByokPolicy,
+  creditsPerUsd,
   error,
 }: {
   initialProviders: ModelProviderItem[];
   tenants: TenantOption[];
   byokPolicy: ByokPolicyEntry[];
+  /** Spec 047: platform AI Credits rate (prices are shown in ¢ and in AI Credits). */
+  creditsPerUsd: number | null;
   error: { status: number; reason: string; message: string } | null;
 }) {
   const router = useRouter();
@@ -213,6 +217,18 @@ export function ProvidersClient({
   const [inputPrice, setInputPrice] = useState("");
   const [outputPrice, setOutputPrice] = useState("");
   const [submitting, setSubmitting] = useState(false);
+
+  // Spec 047: a cost price in US cents per million tokens, also read in AI Credits (before each
+  // client's margin, which the organization pays on top).
+  function priceHint(value: string, fallback: string): string {
+    const cents = Number(value);
+    if (!value.trim() || !Number.isFinite(cents) || cents <= 0) return fallback;
+    const creditsPerM = centsToCredits(cents, creditsPerUsd);
+    const usdPerM = usdPerMillion(cents);
+    return creditsPerM === null
+      ? usdPerM
+      : `${usdPerM} = ${credits(creditsPerM)} / M at cost (each client's margin is added).`;
+  }
 
   async function reload() {
     try {
@@ -571,7 +587,11 @@ export function ProvidersClient({
             />
           </Field>
           <div className="grid grid-cols-2 gap-4">
-            <Field label="Input price ¢/M (optional)" htmlFor="mp-in" hint="0 or empty = unknown cost.">
+            <Field
+              label="Input price (¢ / M tokens, optional)"
+              htmlFor="mp-in"
+              hint={priceHint(inputPrice, "0 or empty = unknown cost.")}
+            >
               <Input
                 id="mp-in"
                 value={inputPrice}
@@ -579,7 +599,11 @@ export function ProvidersClient({
                 inputMode="decimal"
               />
             </Field>
-            <Field label="Output price ¢/M (optional)" htmlFor="mp-out">
+            <Field
+              label="Output price (¢ / M tokens, optional)"
+              htmlFor="mp-out"
+              hint={priceHint(outputPrice, "Shown to clients in AI Credits, margin included.")}
+            >
               <Input
                 id="mp-out"
                 value={outputPrice}

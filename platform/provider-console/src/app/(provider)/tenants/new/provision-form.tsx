@@ -14,7 +14,7 @@ import Link from "next/link";
 import { ApiError, api } from "@/lib/api-client";
 import type { ProvisionResult } from "@/lib/types";
 import { isValidSlug } from "@/lib/config";
-import { usd } from "@/lib/format";
+import { centsToCredits, credits, usd, usdToCredits } from "@/lib/format";
 import {
   Badge,
   Button,
@@ -44,7 +44,12 @@ const DEPARTMENT_TEMPLATES = [
   { key: "security_compliance", label: "Security & Compliance", labelEs: "Seguridad y Cumplimiento" },
 ] as const;
 
-export function ProvisionForm() {
+export function ProvisionForm({
+  creditsPerUsd,
+}: {
+  /** Spec 047: platform rate, to preview what the organization will see. */
+  creditsPerUsd: number | null;
+}) {
   const { push } = useToast();
   const [orgName, setOrgName] = useState("");
   const [adminEmail, setAdminEmail] = useState("");
@@ -69,6 +74,10 @@ export function ProvisionForm() {
 
   const emailValid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(adminEmail.trim());
   const budgetValid = /^\d+(\.\d{1,2})?$/.test(budgetUsd.trim());
+  // Spec 047: the organization will only ever see this budget in AI Credits.
+  const budgetCreditsPreview = budgetValid
+    ? usdToCredits(Number.parseFloat(budgetUsd.trim()), creditsPerUsd)
+    : null;
   const slugValid = slug.trim() === "" || isValidSlug(slug.trim());
   const modelsValid =
     modelPlan === "standard" ||
@@ -209,6 +218,11 @@ export function ProvisionForm() {
                 </dt>
                 <dd className="mt-1">
                   {prov ? `${usd(prov.budget_cents)} / month` : "—"}
+                  {prov && creditsPerUsd ? (
+                    <p className="text-xs text-muted tabular-nums">
+                      {credits(centsToCredits(prov.budget_cents, creditsPerUsd))} for the organization
+                    </p>
+                  ) : null}
                 </dd>
               </div>
               <div>
@@ -397,6 +411,11 @@ export function ProvisionForm() {
                 placeholder="500"
                 required
               />
+              {budgetCreditsPreview !== null ? (
+                <p className="mt-1.5 text-xs font-medium text-foreground tabular-nums">
+                  = {credits(budgetCreditsPreview)} for the organization (it sees AI Credits only)
+                </p>
+              ) : null}
             </Field>
             <Field
               label="Slug (optional)"

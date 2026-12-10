@@ -16,9 +16,9 @@ const MONEY = new Intl.NumberFormat("en-US", {
 export function AiCreditsCard({ rate }: { rate: AiCreditsRate | undefined }) {
   if (!rate) return null;
   const items = [
-    { label: "1,000 credits", value: MONEY.format(rate.usd_per_1000_credits) },
-    { label: "1 USD", value: `${NUMBER.format(rate.credits_per_usd)} credits` },
-    { label: "1 credit", value: MONEY.format(rate.usd_per_credit) },
+    { label: "1,000 AI Credits", value: MONEY.format(rate.usd_per_1000_credits) },
+    { label: "1 USD", value: `${NUMBER.format(rate.credits_per_usd)} AI Credits` },
+    { label: "1 AI Credit", value: MONEY.format(rate.usd_per_credit) },
   ];
   return (
     <section
@@ -28,9 +28,10 @@ export function AiCreditsCard({ rate }: { rate: AiCreditsRate | undefined }) {
       <div className="max-w-xl">
         <p className="text-sm font-semibold text-foreground">{rate.unit}</p>
         <p className="mt-1 text-xs leading-relaxed text-muted">
-          Organizations see budgets and usage only in credits, computed on the billed amount
-          (your margin included). Change the rate with <code className="font-mono">TRUST_AI_CREDITS_PER_USD</code>;
-          it re-expresses every organization&apos;s figures.
+          Organizations see budgets and usage only in AI Credits, computed on the billed amount
+          (your margin included); this console shows every amount in USD and AI Credits. Change the
+          rate with <code className="font-mono">TRUST_AI_CREDITS_PER_USD</code>; it re-expresses every
+          organization&apos;s figures.
         </p>
       </div>
       <dl className="flex shrink-0 gap-6">

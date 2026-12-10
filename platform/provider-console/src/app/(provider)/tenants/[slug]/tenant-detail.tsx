@@ -23,7 +23,8 @@ import type {
   TenantStatusResponse,
 } from "@/lib/types";
 import { adminConsoleLoginUrl } from "@/lib/config";
-import { credits, usd, usdToCredits, dateTime, usagePct } from "@/lib/format";
+import { centsToCredits, credits, usd, usdToCredits, dateTime, usagePct } from "@/lib/format";
+import { DualAmount } from "@/components/dual-amount";
 import {
   Badge,
   Button,
@@ -122,7 +123,9 @@ export function TenantDetail({
       );
       push(
         "success",
-        `"${tenant.name}" is now active with an initial budget of USD ${amount.toFixed(2)}.${
+        `"${tenant.name}" is now active with an initial budget of ${usd(Math.round(amount * 100))}${
+          creditsPreview !== null ? ` (${credits(creditsPreview)})` : ""
+        }.${
           res.notified_org_admins
             ? ` ${res.notified_org_admins} admin(s) notified.`
             : ""
@@ -198,6 +201,26 @@ export function TenantDetail({
 
   const pct = usagePct(tenant.spent_cents_period, orgBudgetCents);
   const adminUrl = adminConsoleLoginUrl(tenant.slug);
+  // Spec 047 (D-047-09): the provider reads budget, consumption and what is left in USD AND in the
+  // AI Credits the organization sees. Over budget is shown as such (the organization reads 0).
+  const remainingCents = orgBudgetCents - tenant.spent_cents_period;
+  const budgetRows = [
+    {
+      label: "Monthly budget",
+      cents: orgBudgetCents,
+      creditsValue: centsToCredits(orgBudgetCents, creditsPerUsd),
+    },
+    {
+      label: "Consumed this period",
+      cents: tenant.spent_cents_period,
+      creditsValue: tenant.spent_credits_period,
+    },
+    {
+      label: remainingCents >= 0 ? "Remaining" : "Over budget by",
+      cents: Math.abs(remainingCents),
+      creditsValue: centsToCredits(Math.abs(remainingCents), creditsPerUsd),
+    },
+  ];
 
   return (
     <>
@@ -310,30 +333,33 @@ export function TenantDetail({
           </CardBody>
         </Card>
 
-        {/* Presupuesto */}
+        {/* Presupuesto: USD + AI Credits (spec 047) */}
         <Card>
-          <CardHeader title="Budget (period)" description="Organization level." />
+          <CardHeader
+            title="Budget (period)"
+            description="Organization level. The organization sees AI Credits only."
+          />
           <CardBody className="space-y-3">
-            <div className="flex items-baseline justify-between">
-              <span className="text-sm text-muted">Spent</span>
-              <span className="text-lg font-semibold tabular-nums">
-                {usd(tenant.spent_cents_period)}
-              </span>
-            </div>
-            {/* Spec 047: the organization reads these figures in AI Credits. */}
-            <div className="flex items-baseline justify-between text-xs text-muted">
-              <span>Organization sees</span>
-              <span className="tabular-nums">
-                {credits(tenant.spent_credits_period)} of{" "}
-                {credits(usdToCredits(orgBudgetCents / 100, creditsPerUsd))}
-              </span>
-            </div>
+            <dl className="space-y-2.5">
+              {budgetRows.map((row) => (
+                <div key={row.label} className="flex items-start justify-between gap-3">
+                  <dt className="pt-0.5 text-sm text-muted">{row.label}</dt>
+                  <dd>
+                    <DualAmount
+                      cents={row.cents}
+                      creditsValue={row.creditsValue}
+                      emphasis={row.label === "Consumed this period"}
+                    />
+                  </dd>
+                </div>
+              ))}
+            </dl>
             <Progress
               pct={pct}
               tone={pct >= 90 ? "danger" : pct >= 70 ? "warning" : "accent"}
             />
             <div className="flex items-baseline justify-between text-xs text-muted">
-              <span>of {usd(orgBudgetCents)} / month</span>
+              <span>Used of the monthly budget</span>
               <span className="tabular-nums">{pct}%</span>
             </div>
           </CardBody>
@@ -511,7 +537,7 @@ export function TenantDetail({
         }
         message={
           confirm === "activate"
-            ? `"${tenant.name}" will become active with an initial budget of USD ${Number.parseFloat(budgetUsd || "0").toFixed(2)}${creditsPreview !== null ? ` (${credits(creditsPreview)} for the organization)` : ""}. Its admins will be notified and everything (agents, models, devices, spend) will start working against that budget. This action is audited.`
+            ? `"${tenant.name}" will become active with an initial budget of ${usd(Math.round(Number.parseFloat(budgetUsd || "0") * 100))}${creditsPreview !== null ? ` (${credits(creditsPreview)} for the organization)` : ""}. Its admins will be notified and everything (agents, models, devices, spend) will start working against that budget. This action is audited.`
             : confirm === "delete"
               ? `"${tenant.name}" will be deleted FOREVER: its Keycloak realm, every user, department, budget, policy, device, agent, credential and audit event. There is no undo. This action is audited (tenant.deleted).`
               : confirm === "suspend"
