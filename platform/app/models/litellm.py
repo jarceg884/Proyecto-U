@@ -255,19 +255,32 @@ class LiteLLMClient:
         Used for idempotent registration (skip models already present) and to
         resolve the id of legacy rows without ``gateway_model_id``.
         """
+        return {
+            route["model_name"]: route["model_id"] for route in self.db_models()
+        }
+
+    def db_models(self) -> list[dict[str, str]]:
+        """GET /model/info -> every DB-registered route as
+        ``{model_name, model_id}``. A model name can have several routes (the
+        real proxy load-balances them), so callers that track routes by id —
+        spec 048 platform providers — read this list instead of the name map.
+        """
         resp = self._request("GET", "/model/info")
         if resp.status_code != 200:
             raise service_unavailable(
                 f"LiteLLM /model/info failed: {resp.status_code} "
                 f"{resp.text[:200]}"
             )
-        out: dict[str, str] = {}
+        out: list[dict[str, str]] = []
         for row in resp.json().get("data", []):
             info = row.get("model_info") or {}
             if info.get("db_model"):
                 model_id = info.get("id")
                 if model_id:
-                    out[row.get("model_name", "")] = str(model_id)
+                    out.append({
+                        "model_name": row.get("model_name", ""),
+                        "model_id": str(model_id),
+                    })
         return out
 
     def list_gateway_models(self) -> list[str]:

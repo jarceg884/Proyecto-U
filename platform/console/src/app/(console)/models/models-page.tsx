@@ -1,19 +1,26 @@
 "use client";
 
 /**
- * Model Access (spec 009 REQ-AC-015, spec 018, spec 032): matriz del
+ * Model access (spec 009 REQ-AC-015, specs 018/032/043/048): matriz del
  * catálogo con aprobaciones por nivel (GET /api/models/access), aprobar
  * (PUT /api/models/access) y revocar (POST /api/models/access/revoke).
- * Spec 032 (mandato Miller): TODA API conectada aporta sus modelos — la
- * matriz agrupa por fuente (sección "Central MaaS" + una sección por
- * conexión BYOK con su status y botón Refresh) y el header ofrece
- * "Refresh catalog" global (POST /api/models/catalog/refresh). Los
- * modelos que la API upstream ya no devuelve se muestran con badge
- * "Stale" y nunca son invocables. La aprobación de modelos ES policy de
- * gobernanza (spec 018, D-018-02): el bloque "Governance policy" muestra
- * el floor invariable approved_models_only y el allowed_models vigente.
+ *
+ * Spec 048: los modelos de la plataforma (filas `source = 'central'`) vienen
+ * de los proveedores que el proveedor del SaaS registra en su Provider
+ * Console; se sincronizan solos cada hora y sus precios salen de las tarifas
+ * publicadas por cada vendor. La organización solo los APRUEBA aquí: no
+ * refresca el catálogo de la plataforma ni sincroniza precios. El único
+ * refresco que puede pedir es el de sus propias conexiones BYOK (botón
+ * Refresh de cada conexión → POST /api/models/catalog/refresh).
+ * Un modelo que su proveedor ya no ofrece (status ≠ available, hoy `stale`)
+ * está RETIRADO: oculto por defecto, visible en gris con "Show retired" para
+ * revisar o revocar sus aprobaciones, y nunca aprobable. El estado crudo del
+ * catálogo jamás se muestra.
+ * La aprobación de modelos ES policy de gobernanza (spec 018, D-018-02): el
+ * bloque "Governance policy" muestra el floor approved_models_only y el
+ * allowed_models vigente.
  */
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useApi } from "@/hooks/use-api";
 import { api, ApiError } from "@/lib/api-client";
 import type {
@@ -29,6 +36,7 @@ import {
   Badge,
   Button,
   Card,
+  CardBody,
   CardHeader,
   ConfirmDialog,
   Dialog,
@@ -44,6 +52,61 @@ import {
   useToast,
 } from "@/components/ui";
 import { IconModels, IconPlus, IconRefresh } from "@/components/icons";
+
+// --- Helpers compartidos con models-overview.tsx -----------------------------
+
+/** Filas centrales escritas antes de spec 048 con la clave cruda del
+ *  proveedor (platform_bootstrap las re-etiqueta): la consola nunca muestra
+ *  la clave, siempre la etiqueta. */
+const LEGACY_PROVIDER_LABELS: Record<string, string> = {
+  huawei_maas: "Huawei Cloud MaaS",
+};
+
+/** Provider label for display — never a raw internal key. */
+export function providerLabel(provider: string | null | undefined): string {
+  if (!provider) return "—";
+  return LEGACY_PROVIDER_LABELS[provider] ?? provider;
+}
+
+/** Spec 048: any catalog status other than `available` (today `stale`)
+ *  means the provider no longer offers the model — it is retired. */
+export function isRetired(status: string | null | undefined): boolean {
+  return status !== "available";
+}
+
+/** Distinct display labels, in first-seen order. */
+export function uniqueProviderLabels(providers: (string | null | undefined)[]): string[] {
+  return [...new Set(providers.map(providerLabel))].filter((label) => label !== "—");
+}
+
+/** Las dos tarjetas de /models (catálogo y Model access) leen el catálogo
+ *  con fetches propios: tras un cambio (proveedor añadido, conexión
+ *  refrescada) ambas se re-sincronizan con este evento de ventana — sin él,
+ *  los modelos recién descubiertos no aparecían para aprobar hasta recargar. */
+const MODELS_CHANGED_EVENT = "trust-agent:models-changed";
+
+export function notifyModelsChanged(): void {
+  window.dispatchEvent(new Event(MODELS_CHANGED_EVENT));
+}
+
+/** Subscribes `onChange` (must be stable, e.g. a useApi refetch). */
+export function useModelsChanged(onChange: () => void): void {
+  useEffect(() => {
+    window.addEventListener(MODELS_CHANGED_EVENT, onChange);
+    return () => window.removeEventListener(MODELS_CHANGED_EVENT, onChange);
+  }, [onChange]);
+}
+
+function plural(n: number, word: string): string {
+  return `${n.toLocaleString("en-US")} ${word}${n === 1 ? "" : "s"}`;
+}
+
+function capitalize(value: string | null | undefined): string {
+  if (!value) return "Unknown";
+  return value.charAt(0).toUpperCase() + value.slice(1);
+}
+
+// --- Componentes ---------------------------------------------------------------
 
 function ApprovalBadges({ row }: { row: AccessModelRow }) {
   if (row.approvals.length === 0) {
@@ -64,22 +127,14 @@ function ApprovalBadges({ row }: { row: AccessModelRow }) {
   );
 }
 
-/** Catalog lifecycle badge (spec 032 D-032-02): stale = gone from the
- *  upstream API on the last refresh — never invocable, shown to the admin
- *  so the approval can be revoked. */
-function CatalogStatusBadge({ status }: { status: string }) {
-  if (status === "available") return null;
-  const tone =
-    status === "stale" ? "warning" : status === "removed" ? "danger" : "neutral";
-  const label =
-    status === "stale"
-      ? "Stale — gone from the API"
-      : status === "removed"
-        ? "Removed"
-        : status === "deprecated"
-          ? "Deprecated"
-          : status;
-  return <Badge tone={tone}>{label}</Badge>;
+/** Spec 048: a retired model can't be used; its approvals stay as history
+ *  so they can be reviewed or revoked. */
+function RetiredBadge() {
+  return (
+    <span title="Its provider no longer offers this model, so it can't be used. Existing approvals are kept as history.">
+      <Badge tone="neutral">Retired</Badge>
+    </span>
+  );
 }
 
 /** Token count → "1M" / "198K" / "—" (MaaS Model List notation: K=1,000, M=1,000,000). */
@@ -110,7 +165,7 @@ function GovernancePolicyBlock({ policy }: { policy: ModelAccessPolicy }) {
         user is the intersection across levels — organization ∩ department ∩ user —
         further narrowed by <span className="font-mono">allowed_models</span>{" "}
         (deny-overrides: a denial at any level wins). BYOK models additionally
-        require their connection to be allowed and active (spec 032).
+        require their connection to be allowed and active.
       </p>
       <p className="mt-2 text-xs">
         <span className="font-medium">allowed_models (org):</span>{" "}
@@ -128,7 +183,7 @@ function GovernancePolicyBlock({ policy }: { policy: ModelAccessPolicy }) {
   );
 }
 
-/** One source group (central MaaS or one BYOK connection) with its own
+/** One source group (platform models or one BYOK connection) with its own
  *  table (spec 032 D-032-06). */
 function ModelGroupTable({
   title,
@@ -146,7 +201,7 @@ function ModelGroupTable({
   onRevoke: (m: AccessModelRow) => void;
 }) {
   return (
-    <section className="mb-6">
+    <section className="mb-6 last:mb-0">
       <div className="mb-2 flex flex-wrap items-center gap-2">
         <h3 className="text-sm font-semibold">{title}</h3>
         {badge}
@@ -166,50 +221,58 @@ function ModelGroupTable({
           </tr>
         </thead>
         <tbody>
-          {rows.map((m) => (
-            <tr key={m.model_name} className="hover:bg-surface-alt/50">
-              <Td>
-                <div className="flex items-center gap-2">
-                  <div>
-                    <p className="font-medium">{m.display_name}</p>
-                    <p className="font-mono text-[11px] text-muted">{m.model_name}</p>
+          {rows.map((m) => {
+            const retired = isRetired(m.catalog_status);
+            return (
+              <tr
+                key={m.model_name}
+                className={`hover:bg-surface-alt/50 ${retired ? "opacity-60" : ""}`}
+              >
+                <Td>
+                  <div className="flex items-center gap-2">
+                    <div>
+                      <p className="font-medium">{m.display_name}</p>
+                      <p className="font-mono text-[11px] text-muted">{m.model_name}</p>
+                    </div>
+                    {retired ? <RetiredBadge /> : null}
                   </div>
-                  <CatalogStatusBadge status={m.catalog_status} />
-                </div>
-              </Td>
-              <Td className="text-xs text-muted">{m.provider}</Td>
-              <Td className="text-xs">
-                <span title={m.max_output_tokens != null ? `Max output: ${formatTokens(m.max_output_tokens)} tokens` : "Max output not documented"}>
-                  {formatTokens(m.context_tokens)}
-                </span>
-              </Td>
-              <Td className="text-xs">{creditsNumber(m.input_price_credits_per_m)}</Td>
-              <Td className="text-xs">{creditsNumber(m.output_price_credits_per_m)}</Td>
-              <Td className="text-xs">{creditsNumber(m.cache_read_price_credits_per_m)}</Td>
-              <Td>
-                <ApprovalBadges row={m} />
-              </Td>
-              <Td>
-                <div className="flex justify-end gap-1.5">
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    onClick={() => onApprove(m)}
-                  >
-                    Approve
-                  </Button>
-                  <Button
-                    variant="danger"
-                    size="sm"
-                    disabled={!m.approvals.some((a) => a.level === "org")}
-                    onClick={() => onRevoke(m)}
-                  >
-                    Revoke
-                  </Button>
-                </div>
-              </Td>
-            </tr>
-          ))}
+                </Td>
+                <Td className="text-xs text-muted">{providerLabel(m.provider)}</Td>
+                <Td className="text-xs">
+                  <span title={m.max_output_tokens != null ? `Max output: ${formatTokens(m.max_output_tokens)} tokens` : "Max output not documented"}>
+                    {formatTokens(m.context_tokens)}
+                  </span>
+                </Td>
+                <Td className="text-xs">{creditsNumber(m.input_price_credits_per_m)}</Td>
+                <Td className="text-xs">{creditsNumber(m.output_price_credits_per_m)}</Td>
+                <Td className="text-xs">{creditsNumber(m.cache_read_price_credits_per_m)}</Td>
+                <Td>
+                  <ApprovalBadges row={m} />
+                </Td>
+                <Td>
+                  <div className="flex justify-end gap-1.5">
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={retired}
+                      title={retired ? "Retired models can't be approved." : undefined}
+                      onClick={() => onApprove(m)}
+                    >
+                      Approve
+                    </Button>
+                    <Button
+                      variant="danger"
+                      size="sm"
+                      disabled={!m.approvals.some((a) => a.level === "org")}
+                      onClick={() => onRevoke(m)}
+                    >
+                      Revoke
+                    </Button>
+                  </div>
+                </Td>
+              </tr>
+            );
+          })}
         </tbody>
       </Table>
     </section>
@@ -228,31 +291,48 @@ export function ModelsPage() {
   const [userId, setUserId] = useState("");
   const [mode, setMode] = useState("central");
   const [submitting, setSubmitting] = useState(false);
-  // Refresh target: "global" | connection_id (spec 032 D-032-03).
+  // Spec 048: retirados ocultos por defecto.
+  const [showRetired, setShowRetired] = useState(false);
+  // Conexión BYOK en refresco (spec 032 D-032-03). El catálogo de la
+  // plataforma no se refresca desde la organización (spec 048 D-048-05).
   const [refreshing, setRefreshing] = useState<string | null>(null);
   // Spec 043: test connection for BYOK connections.
   const [byokTestBusy, setByokTestBusy] = useState<string | null>(null);
   const [byokTestResults, setByokTestResults] = useState<Record<string, TestConnectionResult>>({});
 
-  const departments = budgets.data?.departments ?? [];
+  // La tarjeta del catálogo (models-overview) avisa al añadir o refrescar
+  // una conexión: los modelos nuevos aparecen aquí para aprobarlos.
+  useModelsChanged(overview.refetch);
 
-  // Spec 032 (D-032-06): group the catalog by source — central MaaS plus
+  const departments = budgets.data?.departments ?? [];
+  const byokAllowed = overview.data?.byok_allowed ?? true;
+
+  // Disponibles primero; los retirados solo con "Show retired", al final y
+  // en gris (spec 048).
+  const allModels = overview.data?.models ?? [];
+  const availableModels = allModels.filter((m) => !isRetired(m.catalog_status));
+  const retiredModels = allModels.filter((m) => isRetired(m.catalog_status));
+  const models = showRetired ? [...availableModels, ...retiredModels] : availableModels;
+
+  // Spec 032 (D-032-06): group the catalog by source — platform models plus
   // one section per BYOK connection (name + status + last refresh).
-  // Spec 036 (D-036-06): provider-operated sources get their own sections
-  // (platform-included options, marked by provider — NOT client BYOK).
-  const models = overview.data?.models ?? [];
+  // Spec 048: the platform group names its providers by label only.
   const centralModels = models.filter((m) => m.source === "central");
+  const platformLabels = uniqueProviderLabels(
+    availableModels.filter((m) => m.source === "central").map((m) => m.provider),
+  );
+  // Spec 036 (D-036-06): legacy provider-operated sources (pre-048) keep
+  // their own sections — platform-included options, NOT client BYOK.
   const providerGroups = new Map<
     string,
-    { name: string; baseUrl: string | null; status: string | null; rows: AccessModelRow[] }
+    { name: string; status: string | null; rows: AccessModelRow[] }
   >();
   for (const m of models) {
     if (m.source !== "provider" || !m.provider_id) continue;
     let group = providerGroups.get(m.provider_id);
     if (!group) {
       group = {
-        name: m.provider_display_name ?? m.provider_source_name ?? m.provider_id,
-        baseUrl: m.provider_base_url,
+        name: m.provider_display_name ?? m.provider_source_name ?? providerLabel(m.provider),
         status: m.provider_status,
         rows: [],
       };
@@ -278,46 +358,31 @@ export function ModelsPage() {
     setApproveFor(m);
     setLevel("org");
     // The access mode follows the model's source (spec 032/036): BYOK models
-    // are approved as byok; provider-operated ones as provider; central as
-    // central.
+    // are approved as byok; provider-operated ones as provider; platform
+    // models as central.
     setMode(m.source === "byok" ? "byok" : m.source === "provider" ? "provider" : "central");
   }
 
-  async function refreshCatalog(target: string) {
-    setRefreshing(target);
+  /** Refresh ONE of the organization's own BYOK connections (real fetch of
+   *  its /models). Platform models are synced by the platform itself. */
+  async function refreshConnection(connectionId: string) {
+    setRefreshing(connectionId);
     try {
       const summary = await api<CatalogRefreshSummary>(
         "/api/models/catalog/refresh",
         {
           method: "POST",
-          body: { connection_id: target === "global" ? null : target },
+          body: { connection_id: connectionId },
         },
       );
-      let msg: string;
-      if (summary.connections) {
-        const conns = Object.values(summary.connections);
-        const ok = conns.filter((c) => c.error === undefined);
-        const unreachable = conns.length - ok.length;
-        const discovered = ok.reduce((acc, c) => acc + (c.discovered ?? 0), 0);
-        const stale = ok.reduce((acc, c) => acc + (c.stale ?? 0), 0);
-        const provs = Object.values(summary.providers ?? {});
-        const provOk = provs.filter((p) => p.error === undefined);
-        const provDiscovered = provOk.reduce((acc, p) => acc + (p.discovered ?? 0), 0);
-        const provStale = provOk.reduce((acc, p) => acc + (p.stale ?? 0), 0);
-        msg =
-          `Catalog refreshed — central: ${summary.central?.stale ?? 0} stale, ` +
-          `${summary.central?.restored ?? 0} restored; ${discovered} discovered, ` +
-          `${stale} stale across ${ok.length} connection(s)` +
-          (unreachable > 0 ? `; ${unreachable} unreachable (skipped)` : "") +
-          (provOk.length > 0
-            ? `; providers: ${provDiscovered} discovered, ${provStale} stale across ${provOk.length} provider(s)`
-            : "") +
-          ".";
-      } else {
-        msg = `Connection refreshed — ${summary.discovered ?? 0} discovered, ${summary.stale ?? 0} stale.`;
-      }
-      push("success", msg);
-      overview.refetch();
+      const found = summary.discovered ?? summary.models?.length ?? 0;
+      const retired = summary.stale ?? 0;
+      push(
+        "success",
+        `Connection refreshed — ${plural(found, "model")} found` +
+          (retired > 0 ? `, ${retired.toLocaleString("en-US")} retired.` : "."),
+      );
+      notifyModelsChanged();
     } catch (cause) {
       push("error", cause instanceof ApiError ? cause.message : "Refresh failed.");
     } finally {
@@ -396,29 +461,30 @@ export function ModelsPage() {
   return (
     <Card>
       <CardHeader
-        title="Model catalog & approvals"
+        title="Model access"
         description={
-          (overview.data?.byok_allowed ?? true)
-            ? "Every connected API contributes its models (central MaaS + your BYOK connections). Only approved models can be used. Prices in AI Credits per million tokens. Approvals cascade: org → department → user."
-            : "Models from the platform providers enabled for your organization. Only approved models can be used. Prices in AI Credits per million tokens. Approvals cascade: org → department → user."
+          byokAllowed
+            ? "Platform models plus the models of your own connections (BYOK). Only approved models can be used. Prices in AI Credits per million tokens. Approvals cascade: organization → department → user."
+            : "Platform models available to your organization. Only approved models can be used. Prices in AI Credits per million tokens. Approvals cascade: organization → department → user."
         }
         actions={
-          <div className="flex items-center gap-2">
-            <Button
-              variant="secondary"
-              size="sm"
-              loading={refreshing === "global"}
-              disabled={refreshing !== null}
-              onClick={() => refreshCatalog("global")}
-            >
-              <IconRefresh size={13} /> Refresh catalog
-            </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            {retiredModels.length > 0 ? (
+              <Button
+                variant="ghost"
+                size="sm"
+                aria-pressed={showRetired}
+                onClick={() => setShowRetired((shown) => !shown)}
+              >
+                {showRetired ? "Hide retired" : `Show retired (${retiredModels.length})`}
+              </Button>
+            ) : null}
             <Button
               variant="primary"
               size="sm"
-              disabled={overview.data?.models.length ? false : true}
+              disabled={availableModels.length === 0}
               onClick={() => {
-                const first = overview.data?.models.find((m) => m.approvals.length === 0);
+                const first = availableModels.find((m) => m.approvals.length === 0);
                 if (first) {
                   openApprove(first);
                 } else {
@@ -443,19 +509,31 @@ export function ModelsPage() {
         ) : (
           <ErrorState error={overview.error} onRetry={overview.refetch} context="GET /api/models/access" />
         )
-      ) : models.length === 0 ? (
+      ) : allModels.length === 0 ? (
         <EmptyState
-          title="The model catalog is empty"
-          description="Refresh the catalog to discover the models of the connected APIs, or add an LLM connection under Credentials."
+          icon={<IconModels size={18} />}
+          title="No models yet"
+          description={
+            byokAllowed
+              ? "Platform models appear here automatically once your platform provider publishes them. You can also add your own provider (BYOK)."
+              : "Platform models appear here automatically once your platform provider publishes them."
+          }
         />
       ) : (
-        <>
+        <CardBody>
           <GovernancePolicyBlock policy={overview.data!.policy} />
+          {models.length === 0 ? (
+            <EmptyState
+              icon={<IconModels size={18} />}
+              title="No models available right now"
+              description={`Retired models are hidden (${retiredModels.length}). Show them to review or revoke their approvals.`}
+            />
+          ) : null}
           {centralModels.length > 0 ? (
             <ModelGroupTable
-              title="Central MaaS"
-              subtitle="Platform gateway (Huawei Cloud ModelArts Studio) — shared, provider-operated."
-              badge={<Badge tone="accent">central</Badge>}
+              title="Platform models"
+              subtitle={[...platformLabels, "Synced automatically every hour"].join(" · ")}
+              badge={<Badge tone="success">Included in your plan</Badge>}
               rows={centralModels}
               onApprove={openApprove}
               onRevoke={setRevokeFor}
@@ -465,15 +543,12 @@ export function ModelsPage() {
             <ModelGroupTable
               key={pid}
               title={group.name}
-              subtitle={
-                (group.baseUrl ? `${group.baseUrl} — ` : "") +
-                "model provider registered by the platform provider and enabled for your organization (platform-included)."
-              }
+              subtitle="Model provider included by your platform provider."
               badge={
                 <div className="flex items-center gap-1.5">
-                  <Badge tone="accent">provider</Badge>
+                  <Badge tone="success">Included in your plan</Badge>
                   <Badge tone={group.status === "active" ? "success" : "danger"}>
-                    {group.status ?? "unknown"}
+                    {capitalize(group.status)}
                   </Badge>
                 </div>
               }
@@ -495,7 +570,7 @@ export function ModelsPage() {
                 <div className="flex items-center gap-1.5">
                   <Badge tone="info">BYOK connection</Badge>
                   <Badge tone={group.status === "active" ? "success" : "danger"}>
-                    {group.status ?? "unknown"}
+                    {capitalize(group.status)}
                   </Badge>
                   <Button
                     variant="primary"
@@ -510,8 +585,8 @@ export function ModelsPage() {
                     variant="secondary"
                     size="sm"
                     loading={refreshing === cid}
-                    disabled={refreshing !== null}
-                    onClick={() => refreshCatalog(cid)}
+                    disabled={refreshing !== null || group.status !== "active"}
+                    onClick={() => refreshConnection(cid)}
                   >
                     <IconRefresh size={13} /> Refresh
                   </Button>
@@ -522,7 +597,7 @@ export function ModelsPage() {
               onRevoke={setRevokeFor}
             />
           ))}
-        </>
+        </CardBody>
       )}
 
       {/* Aprobar */}
@@ -582,16 +657,16 @@ export function ModelsPage() {
             htmlFor="approve-mode"
             hint={
               approveFor?.source === "byok"
-                ? "BYOK: this model is served by the connection's own API key — it stays invocable only while the connection is allowed and active."
-                : (overview.data?.byok_allowed ?? true)
-                  ? "Central: Huawei Cloud MaaS via the platform gateway. BYOK: the user's own key."
-                  : "Central: Huawei Cloud MaaS via the platform gateway. Provider: platform-included model sources."
+                ? "BYOK: this model is served with your connection's own API key — it stays usable only while the connection is allowed and active."
+                : byokAllowed
+                  ? "Platform: served by your platform provider and billed in AI Credits. BYOK: served with your organization's own provider key."
+                  : "Platform: served by your platform provider and billed in AI Credits."
             }
           >
             <Select id="approve-mode" value={mode} onChange={(e) => setMode(e.target.value)}>
-              <option value="central">Central (platform gateway)</option>
-              {(overview.data?.byok_allowed ?? true) && (
-                <option value="byok">BYOK (user&apos;s own key)</option>
+              <option value="central">Platform</option>
+              {byokAllowed && (
+                <option value="byok">BYOK (your own key)</option>
               )}
             </Select>
           </Field>

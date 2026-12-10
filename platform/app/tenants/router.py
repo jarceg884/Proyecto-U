@@ -202,3 +202,26 @@ def tenant_healthcheck(
     """Automated post-provisioning verification (REQ-ONB-032)."""
     _require_provision_permission(principal)
     return healthcheck(get_engine(), get_migrator_engine(), _kc(), slug)
+
+
+@router.get("/{slug}/usage")
+def tenant_usage(
+    slug: str,
+    period: str = "month",
+    principal: Principal = Depends(get_provider_principal),
+):
+    """Spec 048 (D-048-08): the provider's view of a client's consumption —
+    per model, requests, tokens in/out, base cost and billed amount (USD
+    cents + AI Credits). Slug resolved cross-tenant (migrator); the ledger is
+    read as trust_app inside the tenant scope (D-ONB-10)."""
+    from ..db import tenant_tx
+    from ..governance import usage
+
+    _require_provision_permission(principal)
+    existing = find_tenant_by_slug(get_migrator_engine(), slug)
+    if existing is None:
+        raise not_found("Tenant not found.")
+    window = usage.resolve_window(period, None, None)
+    with tenant_tx(get_engine(), str(existing["id"])) as conn:
+        result = usage.provider_model_usage(conn, window=window)
+    return {"slug": slug, **result}

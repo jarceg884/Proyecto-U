@@ -264,6 +264,10 @@ def env(idp, litellm_fake):
     # the organization's credits API. tests/test_ai_credits.py pins the real
     # default (50: 1,000 credits = $20) and checks the conversion itself.
     os.environ["TRUST_AI_CREDITS_PER_USD"] = "100"
+    # Spec 048 (D-048-11): no network price fetches in the suite — the price
+    # source tests opt in with their own fetcher.
+    os.environ["TRUST_PRICE_SOURCE_HUAWEI_URL"] = ""
+    os.environ["TRUST_PRICE_SOURCE_LITELLM_URL"] = ""
     # Spec 023 (download bundle): the API packages the plugin from this tree
     # (in the container the Dockerfile copies it to /opt/trust-agent/...).
     os.environ["TRUST_HERMES_PLUGIN_DIR"] = os.path.join(

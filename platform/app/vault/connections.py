@@ -223,7 +223,9 @@ def effective_connections_for_user(conn: Connection, principal: Principal) -> di
                     "id": str(r["id"]),
                     "kind": r["kind"],
                     "name": r["name"],
-                    "metadata": r["metadata"] or {},
+                    # Spec 047: the device is an organization principal —
+                    # declared BYOK prices travel in AI Credits, never cents.
+                    "metadata": credits.tenant_view(r["metadata"] or {}),
                 })
     return {"catalog": catalog, "custom": custom}
 

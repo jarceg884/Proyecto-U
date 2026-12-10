@@ -1,19 +1,18 @@
-"""Provider model-provider routes (spec 036 + 043, mandato Miller).
+"""Provider model-provider routes (spec 036 + 043 + 048).
 
-``/api/admin/model-providers`` — the provider registers model sources
-(OpenAI-compatible endpoint + key in vault envelope), fetches their models
-with a REAL ``GET {base_url}/models`` and enables them per tenant ("qué
-accesos le doy a este cliente"). Operator auth (spec 025) + data-driven
-permission ``providers.manage`` (D-ONB-02). The API key NEVER appears in
-any response, log or audit payload.
+``/api/admin/model-providers`` — the platform provider registers its model
+sources (OpenAI-compatible endpoint + key in a vault envelope). Spec 048:
+every registered provider feeds the CENTRAL catalog (every organization sees
+its models and approves the ones it wants); the models sync automatically
+and on demand ("Sync now"). Operator auth (spec 025) + data-driven
+permission ``providers.manage`` (D-ONB-02). The API key NEVER appears in any
+response, log or audit payload.
 
-Spec 043: test connection (real GET /models with timer) + BYOK gating per
-tenant (switch on/off; when off, the option is HIDDEN from the client's
-Admin Console — total hiding, not grayed).
+Spec 043: BYOK gating per tenant (switch on/off; when off, the option is
+HIDDEN from the client's Admin Console — total hiding, not grayed).
 """
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel
-from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
 from ..auth.service import Principal, get_provider_principal
@@ -32,7 +31,7 @@ def _require_manage(principal: Principal) -> None:
 def _operator(request: Request) -> dict:
     """Operator identity for ops.provider_audit (spec 025 D-PS-07, patrón
     t_4f4b0eb1): get_provider_principal lo deja en request.state — nada de
-    parsear display_name; el) break-glass token no carga identidad."""
+    parsear display_name; el break-glass token no carga identidad."""
     op = getattr(request.state, "provider_operator", None) or {}
     return {
         "operator_id": op.get("id"),
@@ -45,12 +44,22 @@ class CreateBody(BaseModel):
     base_url: str
     api_key: str
     display_name: str | None = None
+    preset: str | None = None
     input_price_cents_per_m: float | None = None
     output_price_cents_per_m: float | None = None
 
 
-class EnableBody(BaseModel):
-    tenant: str  # slug or uuid
+class UpdateBody(BaseModel):
+    display_name: str | None = None
+    base_url: str | None = None
+    api_key: str | None = None
+    input_price_cents_per_m: float | None = None
+    output_price_cents_per_m: float | None = None
+
+
+class TestBody(BaseModel):
+    base_url: str
+    api_key: str
 
 
 class StatusBody(BaseModel):
@@ -65,16 +74,14 @@ class ByokPolicyBody(BaseModel):
 
 @router.get("")
 def list_model_providers(
-    request: Request,
     principal: Principal = Depends(get_provider_principal),
     engine: Engine = Depends(get_engine),
     migrator_engine: Engine = Depends(get_migrator_engine),
 ):
     _require_manage(principal)
-    # Cross-tenant read (BYPASSRLS migrator): the model count lives in
-    # catalog.model_catalog under per-tenant RLS (AC-032-07) and the
-    # provider plane has no tenant context.
-    return {"providers": providers.list_providers(engine, migrator_engine)}
+    # Cross-tenant read (BYPASSRLS migrator): how many organizations approved
+    # each provider's models lives in model_access under per-tenant RLS.
+    return providers.list_providers(engine, migrator_engine)
 
 
 @router.post("", status_code=201)
@@ -84,6 +91,7 @@ def create_model_provider(
     principal: Principal = Depends(get_provider_principal),
     engine: Engine = Depends(get_engine),
 ):
+    """Register + immediate sync: its models reach every organization."""
     _require_manage(principal)
     return providers.create_provider(
         engine,
@@ -91,9 +99,36 @@ def create_model_provider(
         base_url=body.base_url,
         api_key=body.api_key,
         display_name=body.display_name,
+        preset=body.preset,
         input_price_cents_per_m=body.input_price_cents_per_m,
         output_price_cents_per_m=body.output_price_cents_per_m,
         operator=_operator(request),
+    )
+
+
+@router.post("/test")
+def test_unsaved_connection(
+    body: TestBody,
+    principal: Principal = Depends(get_provider_principal),
+):
+    """REAL GET {base_url}/models for an endpoint + key that are NOT saved
+    yet (the console tests before saving). Never echoes the key."""
+    _require_manage(principal)
+    return providers.test_new_connection(body.base_url, body.api_key)
+
+
+@router.post("/prices/refresh")
+def refresh_published_prices(
+    request: Request,
+    principal: Principal = Depends(get_provider_principal),
+    engine: Engine = Depends(get_engine),
+):
+    """D-048-11 "Refresh prices": fetch now the prices the vendors publish
+    (Huawei MaaS billing page, LiteLLM price catalog). A change re-prices
+    the catalog and the gateway. Declared before /{provider_id}/refresh."""
+    _require_manage(principal)
+    return providers.refresh_prices(
+        engine, force=True, trigger="operator", operator=_operator(request),
     )
 
 
@@ -102,7 +137,6 @@ def create_model_provider(
 
 @router.get("/byok-policy")
 def get_byok_policy(
-    request: Request,
     principal: Principal = Depends(get_provider_principal),
     migrator_engine: Engine = Depends(get_migrator_engine),
 ):
@@ -133,76 +167,75 @@ def put_byok_policy(
 @router.get("/{provider_id}")
 def get_model_provider(
     provider_id: str,
-    request: Request,
     principal: Principal = Depends(get_provider_principal),
     engine: Engine = Depends(get_engine),
     migrator_engine: Engine = Depends(get_migrator_engine),
 ):
     _require_manage(principal)
     provider_id = require_uuid(provider_id, "provider_id")
-    # Cross-tenant read for the catalog rows (BYPASSRLS migrator, same
-    # reason as the listing): RLS would hide every tenant's model row.
-    detail = providers.get_provider(engine, provider_id, migrator_engine)
-    # Resolve tenant slugs cross-tenant (migrator read, D-ONB-10).
-    with migrator_engine.connect() as conn:
-        rows = {
-            str(r["id"]): r["slug"]
-            for r in conn.execute(
-                text("SELECT id, slug FROM tenants")
-            ).mappings()
-        }
-    for t in detail["tenants"]:
-        t["slug"] = rows.get(t["tenant_id"])
-    return detail
+    return providers.get_provider(engine, migrator_engine, provider_id)
 
 
-@router.post("/{provider_id}/refresh")
-def refresh_model_provider(
+@router.patch("/{provider_id}")
+def update_model_provider(
     provider_id: str,
+    body: UpdateBody,
     request: Request,
     principal: Principal = Depends(get_provider_principal),
     engine: Engine = Depends(get_engine),
 ):
+    """Edit display name, URL, key (rotation) or default prices. Only the
+    fields present in the body change; a price set to null clears it."""
     _require_manage(principal)
     provider_id = require_uuid(provider_id, "provider_id")
-    return providers.refresh_provider(
-        engine, provider_id, operator=_operator(request)
+    changes = {
+        field: getattr(body, field) for field in body.model_fields_set
+    }
+    return providers.update_provider(
+        engine, provider_id, changes, operator=_operator(request),
     )
 
 
-@router.post("/{provider_id}/tenants", status_code=201)
-def enable_for_tenant(
+@router.delete("/{provider_id}")
+def delete_model_provider(
     provider_id: str,
-    body: EnableBody,
     request: Request,
+    confirm: str | None = None,
     principal: Principal = Depends(get_provider_principal),
     engine: Engine = Depends(get_engine),
     migrator_engine: Engine = Depends(get_migrator_engine),
 ):
+    """Delete (``?confirm=<provider name>``): routes removed, models retired
+    for every organization, catalog rows and approvals kept."""
     _require_manage(principal)
     provider_id = require_uuid(provider_id, "provider_id")
-    return providers.enable_for_tenant(
-        engine, migrator_engine, provider_id, body.tenant,
+    return providers.delete_provider(
+        engine, migrator_engine, provider_id, confirm=confirm,
         operator=_operator(request),
     )
 
 
-@router.delete("/{provider_id}/tenants/{tenant_id}")
-def disable_for_tenant(
+@router.post("/{provider_id}/sync")
+def sync_model_provider(
     provider_id: str,
-    tenant_id: str,
     request: Request,
     principal: Principal = Depends(get_provider_principal),
     engine: Engine = Depends(get_engine),
-    migrator_engine: Engine = Depends(get_migrator_engine),
 ):
+    """"Sync now": real fetch of the provider's model list + routes. The
+    result says what changed, or why it failed (never a 5xx for upstream
+    errors)."""
     _require_manage(principal)
     provider_id = require_uuid(provider_id, "provider_id")
-    tenant_id = require_uuid(tenant_id, "tenant_id")
-    return providers.disable_for_tenant(
-        engine, migrator_engine, provider_id, tenant_id,
-        operator=_operator(request),
+    return providers.sync_provider(
+        engine, provider_id, trigger="operator", operator=_operator(request),
     )
+
+
+# Spec 036 name of "Sync now", kept for existing scripts.
+router.add_api_route(
+    "/{provider_id}/refresh", sync_model_provider, methods=["POST"],
+)
 
 
 @router.post("/{provider_id}/status")
@@ -212,27 +245,43 @@ def set_status(
     request: Request,
     principal: Principal = Depends(get_provider_principal),
     engine: Engine = Depends(get_engine),
-    migrator_engine: Engine = Depends(get_migrator_engine),
 ):
     _require_manage(principal)
     provider_id = require_uuid(provider_id, "provider_id")
     return providers.set_provider_status(
-        engine, migrator_engine, provider_id, body.status,
-        operator=_operator(request),
+        engine, provider_id, body.status, operator=_operator(request),
     )
 
-
-# --- Test connection (spec 043, D-043-01) -----------------------------------
 
 @router.post("/{provider_id}/test-connection")
 def test_connection(
     provider_id: str,
-    request: Request,
     principal: Principal = Depends(get_provider_principal),
     engine: Engine = Depends(get_engine),
 ):
-    """REAL GET {base_url}/models with timer — returns models, latency or
-    a clear error (never 5xx for upstream failures). Key never in response."""
+    """REAL GET {base_url}/models with the stored key and a timer — models,
+    latency or a clear error (never 5xx for upstream failures)."""
     _require_manage(principal)
     provider_id = require_uuid(provider_id, "provider_id")
     return providers.test_provider_connection(engine, provider_id)
+
+
+# --- Spec 036 per-organization enablement: replaced by spec 048 -------------
+
+@router.post("/{provider_id}/tenants")
+def enable_for_tenant_gone(
+    provider_id: str,
+    principal: Principal = Depends(get_provider_principal),
+):
+    _require_manage(principal)
+    providers.legacy_enablement_gone()
+
+
+@router.delete("/{provider_id}/tenants/{tenant_id}")
+def disable_for_tenant_gone(
+    provider_id: str,
+    tenant_id: str,
+    principal: Principal = Depends(get_provider_principal),
+):
+    _require_manage(principal)
+    providers.legacy_enablement_gone()

@@ -5,8 +5,13 @@
  * corrección Miller t_360a752e (vive en el Admin Console del cliente).
  */
 import { ApiError, api } from "@/lib/control-plane";
+import { adminConsoleLoginUrl } from "@/lib/config";
 import { getProviderToken } from "@/lib/provider-session";
-import type { TenantListItem, TenantListResponse } from "@/lib/types";
+import type {
+  TenantListItem,
+  TenantListResponse,
+  TenantUsageResponse,
+} from "@/lib/types";
 import { ErrorState, PageHeader } from "@/components/ui";
 import { TenantDetail } from "./tenant-detail";
 
@@ -60,5 +65,31 @@ export default async function TenantDetailPage({
     );
   }
 
-  return <TenantDetail tenant={tenant} creditsPerUsd={creditsPerUsd} />;
+  // Spec 048 (D-048-08): consumption per model (tokens + USD + AI Credits),
+  // provider-only. A failure here does not hide the rest of the page.
+  let usage: TenantUsageResponse | null = null;
+  let usageError: { status: number; reason: string; message: string } | null = null;
+  try {
+    usage = await api<TenantUsageResponse>(
+      `/api/admin/tenants/${encodeURIComponent(slug)}/usage?period=month`,
+      { bearer: token },
+    );
+  } catch (cause) {
+    usageError =
+      cause instanceof ApiError
+        ? { status: cause.status, reason: cause.reason, message: cause.message }
+        : { status: 500, reason: "unknown", message: "Usage could not be loaded." };
+  }
+
+  return (
+    <TenantDetail
+      tenant={tenant}
+      creditsPerUsd={creditsPerUsd}
+      usage={usage}
+      usageError={usageError}
+      // Server-side: TRUST_ADMIN_CONSOLE_URL is a runtime env of the server;
+      // computed in the browser it fell back to 127.0.0.1 (React #418).
+      adminUrl={adminConsoleLoginUrl(tenant.slug)}
+    />
+  );
 }

@@ -332,145 +332,6 @@ def mark_connection_stale(
     return count
 
 
-def refresh_central(
-    conn: Connection,
-    tenant_id: str,
-    *,
-    litellm: LiteLLMClient | None = None,
-    actor_role: str = "system",
-    actor_id: str | None = None,
-) -> dict:
-    """Central source: reconcile catalog ↔ LIVE upstream /models (spec 018
-    §5, D-018-07 — the authoritative source for the SET of central models)
-    and catalog ↔ gateway routing (spec 032, the operative access path).
-
-    - central ``available`` absent from the live upstream → ``stale``
-      (fail-closed: out of allowed-for-me, verify 403, plan ``standard``
-      no longer approves it). Existing ``model_access`` rows are KEPT —
-      the status gate makes them ineffective, preserving approval history.
-    - central ``stale`` that reappears upstream AND is routed → restored
-      to ``available``.
-    - upstream deployment missing from the catalog → INSERTED as central
-      ``available`` with NULL pricing/limits (unknown until a doc-stamped
-      migration — same contract as BYOK declared-0 pricing) and registered
-      in the gateway so it routes from the first refresh. The audit
-      payload's ``added`` list is the operational trigger for that
-      migration.
-
-    Without ``TRUST_MAAS_ENDPOINT``/``TRUST_MAAS_API_KEY`` the upstream leg
-    is skipped and the refresh degrades to the gateway-routing check only —
-    it never marks ``available`` anything it has not seen (no fail-open).
-    The provider key lives in memory per call; it never reaches responses,
-    logs nor the audit payload.
-    """
-    litellm = litellm or get_litellm()
-    settings = get_settings()
-    gateway_models = set(litellm.list_gateway_models())
-    upstream_ids: set[str] | None = None
-    if settings.maas_endpoint and settings.maas_api_key:
-        upstream_ids = set(
-            fetch_upstream_models(settings.maas_endpoint, settings.maas_api_key)
-        )
-
-    rows = conn.execute(
-        text(
-            "SELECT id, model_name, status FROM catalog.model_catalog "
-            "WHERE source = 'central'"
-        )
-    ).mappings()
-    stale = restored = 0
-    known: set[str] = set()
-    for r in rows:
-        name = r["model_name"]
-        known.add(name)
-        routed = name in gateway_models
-        # Upstream leg (authoritative when configured): a model the live
-        # /models no longer lists is NOT usable even if the gateway still
-        # routes it (the gateway would forward straight into an upstream
-        # 404 — the exact GAP M-2 failure mode).
-        in_upstream = (name in upstream_ids) if upstream_ids is not None else None
-        usable = routed and in_upstream is not False
-        if r["status"] == "available" and not usable:
-            conn.execute(
-                text(
-                    "UPDATE catalog.model_catalog SET status = 'stale', "
-                    "updated_at = now() WHERE id = CAST(:id AS uuid)"
-                ),
-                {"id": str(r["id"])},
-            )
-            stale += 1
-        elif r["status"] == "stale" and usable:
-            conn.execute(
-                text(
-                    "UPDATE catalog.model_catalog SET status = 'available', "
-                    "updated_at = now() WHERE id = CAST(:id AS uuid)"
-                ),
-                {"id": str(r["id"])},
-            )
-            restored += 1
-
-    # New upstream deployments absent from the catalog (D-018-07 "alta"):
-    # central row with NULL pricing/limits + immediate gateway registration.
-    added: list[str] = []
-    if upstream_ids is not None:
-        for name in sorted(upstream_ids - known):
-            conn.execute(
-                text(
-                    "INSERT INTO catalog.model_catalog "
-                    "  (model_name, display_name, provider, status, source, "
-                    "   last_seen_at) "
-                    "VALUES (:name, :name, 'huawei_maas', 'available', "
-                    "        'central', now()) "
-                    "ON CONFLICT (model_name) WHERE source = 'central' "
-                    "DO UPDATE SET status = 'available', last_seen_at = now(), "
-                    "  updated_at = now()"
-                ),
-                {"name": name},
-            )
-            if name not in gateway_models:
-                created = litellm.add_model(
-                    model_name=name,
-                    upstream_model=f"openai/{name}",
-                    api_base=settings.maas_endpoint,
-                    api_key=settings.maas_api_key,
-                )
-                gateway_model_id = str(created.get("model_id") or "")
-                if gateway_model_id:
-                    conn.execute(
-                        text(
-                            "UPDATE catalog.model_catalog "
-                            "SET gateway_model_id = :gmid WHERE model_name = :name"
-                        ),
-                        {"gmid": gateway_model_id, "name": name},
-                    )
-            added.append(name)
-
-    summary = {
-        "scope": "central", "stale": stale, "restored": restored,
-        "added": added,
-        "gateway_models": len(gateway_models),
-        "upstream_models": len(upstream_ids) if upstream_ids is not None else None,
-    }
-    if added:
-        # Modelo(s) nuevo(s) recién registrados en el gateway: si su nombre
-        # ya está en huawei_pricing, el precio real debe aplicar YA, no
-        # esperar hasta 6h del schedule (mandato Miller: "se agrega
-        # automático"). Best-effort: un reload fallido no rompe el refresh
-        # (el modelo ya quedó disponible; el pricing_sync normal lo alcanza).
-        try:
-            from . import huawei_pricing
-
-            huawei_pricing.sync_now()
-        except Exception:
-            pass
-    audit.emit(
-        conn, tenant_id=tenant_id, actor_role=actor_role, actor_id=actor_id,
-        action="model.catalog_refreshed", target_type="model_catalog",
-        payload=summary,
-    )
-    return summary
-
-
 def refresh_tenant(
     conn: Connection,
     tenant_id: str,
@@ -479,16 +340,21 @@ def refresh_tenant(
     actor_role: str = "system",
     actor_id: str | None = None,
 ) -> dict:
-    """Global refresh: central + every active llm connection of the tenant
-    + every model provider the PROVIDER enabled for this tenant (spec 036
-    D-036-05 — the per-tenant leg; shared gateway routes are managed by the
-    provider-side lifecycle, never deleted here)."""
+    """An organization's catalog refresh: every active llm (BYOK) connection
+    of the tenant, with a real fetch each.
+
+    Spec 048 (D-048-05): the platform catalog (the models of the providers
+    registered in the Provider Console) is no longer refreshed per tenant —
+    the platform syncs it once for everyone, automatically
+    (``providers.sync_due_providers``). The result carries its status under
+    ``central`` (how many platform models are available and when they were
+    last synced), never provider details.
+    """
+    from . import providers as platform_providers
+
     litellm = litellm or get_litellm()
     result: dict = {
-        "central": refresh_central(
-            conn, tenant_id, litellm=litellm,
-            actor_role=actor_role, actor_id=actor_id,
-        ),
+        "central": platform_providers.platform_catalog_status(conn),
         "connections": {},
     }
     rows = conn.execute(
@@ -508,22 +374,14 @@ def refresh_tenant(
             )
         except Exception as exc:
             # One unreachable upstream must never block the refresh of the
-            # remaining connections (nor the central sync, already done):
-            # the error is reported per connection — no models are invented
-            # for it and its rows simply keep their previous status
-            # (constitution I: the catalog never fabricates).
+            # remaining connections: the error is reported per connection —
+            # no models are invented for it and its rows simply keep their
+            # previous status (constitution I: the catalog never fabricates).
             result["connections"][connection_id] = {
                 "scope": "connection",
                 "connection_id": connection_id,
                 "error": f"{type(exc).__name__}: {exc}",
             }
-
-    # Spec 036 (D-036-05): the provider leg — same containment per source.
-    from . import providers as provider_sources
-
-    result["providers"] = provider_sources.tenant_provider_leg(
-        conn, tenant_id, litellm=litellm, actor_role=actor_role,
-    )
     return result
 
 
@@ -543,13 +401,7 @@ def active_llm_tenants(migrator_engine) -> list[str]:
 
 def active_tenants(migrator_engine) -> list[str]:
     """All active tenants (cross-tenant read via the BYPASSRLS migrator
-    connection, D-CP-10 pattern).
-
-    Spec 018 §5 (D-018-07): the periodic catalog refresh runs for EVERY
-    active tenant, not only those with llm connections — central-catalog
-    drift (a model retired or deployed upstream) affects all of them, and
-    refresh_tenant's central leg is the sync mechanism.
-    """
+    connection, D-CP-10 pattern)."""
     from sqlalchemy import text as _text
 
     with migrator_engine.connect() as c:

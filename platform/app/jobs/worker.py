@@ -28,9 +28,10 @@ from .service import (
 register_invite_handler()
 
 
-# Spec 032 (D-032-03): periodic catalog refresh job — re-syncs the model
-# catalog of the tenant from its connected APIs (central gateway + every
-# active llm connection). Real fetches, audited per refresh.
+# Spec 032 (D-032-03): periodic catalog refresh job — re-syncs the BYOK
+# models of the tenant from its llm connections. Real fetches, audited per
+# refresh. Spec 048: the platform catalog is synced once for everyone by
+# sync_platform_providers below, not per tenant.
 def _handle_catalog_refresh(conn, job) -> dict:
     from ..models import discovery
 
@@ -43,20 +44,19 @@ register_handler("model.catalog_refresh", _handle_catalog_refresh)
 
 
 def enqueue_periodic_refresh(app_engine, migrator_engine, hours: float) -> int:
-    """Idempotently enqueue one refresh job per window for EVERY active
-    tenant (restart-safe: the idempotency key dedupes within the window;
-    nothing critical lives in this process, C2).
+    """Idempotently enqueue one refresh job per window for every active
+    tenant WITH llm (BYOK) connections (restart-safe: the idempotency key
+    dedupes within the window; nothing critical lives in this process, C2).
 
-    Spec 018 §5 (D-018-07): the refresh covers all active tenants — the
-    central leg reconciles the catalog against the live upstream /models,
-    and central drift affects every tenant, not only those with llm
-    connections (spec 032 behavior).
+    Spec 048 (D-048-05): tenants without connections have nothing of their
+    own to refresh — the platform models reach them through
+    ``sync_platform_providers``.
     """
     window = int(time.time() // (max(hours, 0.1) * 3600))
     from ..models import discovery
 
     count = 0
-    for tenant_id in discovery.active_tenants(migrator_engine):
+    for tenant_id in discovery.active_llm_tenants(migrator_engine):
         enqueue(
             app_engine,
             tenant_id=tenant_id,
@@ -66,6 +66,24 @@ def enqueue_periodic_refresh(app_engine, migrator_engine, hours: float) -> int:
         )
         count += 1
     return count
+
+
+def sync_platform_providers(app_engine, hours: float) -> list[dict]:
+    """Spec 048 (D-048-05): sync the models of every provider registered in
+    the Provider Console whose last sync is older than ``hours`` — new
+    upstream models appear for every organization, vanished ones retire.
+    The due time lives in ``ops.model_providers`` (restart-safe)."""
+    from ..models import providers
+
+    return providers.sync_due_providers(app_engine, hours=hours)
+
+
+def refresh_platform_prices(app_engine) -> dict:
+    """Spec 048 (D-048-11): fetch the prices the vendors publish when due
+    (``price_refresh_hours``); a change re-prices the catalog and routes."""
+    from ..models import providers
+
+    return providers.refresh_prices(app_engine, trigger="schedule")
 
 
 def run_once(app_engine, migrator_engine) -> int:
@@ -119,6 +137,9 @@ def main(argv: list[str] | None = None) -> int:
 
     # Spec 032: periodic catalog-refresh enqueue (idempotent per window).
     next_refresh_enqueue = 0.0
+    # Spec 048: platform providers sync (checked every 5 min; each provider
+    # syncs when its own last sync is older than catalog_refresh_hours).
+    next_provider_sync = 0.0
 
     while not stop["flag"]:
         ran = run_once(app_engine, migrator_engine)
@@ -126,6 +147,46 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if ran == 0:
             time.sleep(args.interval)
+        if time.time() >= next_provider_sync:
+            try:
+                prices = refresh_platform_prices(app_engine)
+                fetched = {
+                    name: state for name, state in prices["sources"].items()
+                    if state.get("ok") is not None
+                }
+                if fetched:
+                    print(
+                        "[jobs-worker] price sources: " + ", ".join(
+                            f"{name}={'ok' if state['ok'] else 'error'}"
+                            for name, state in fetched.items()
+                        ) + f" changed={prices['changed']}",
+                        flush=True,
+                    )
+            except Exception as exc:  # scheduling never kills the loop
+                print(
+                    f"[jobs-worker] price refresh failed: "
+                    f"{type(exc).__name__}: {exc}",
+                    flush=True,
+                )
+            try:
+                for result in sync_platform_providers(
+                    app_engine, settings.catalog_refresh_hours,
+                ):
+                    state = "ok" if result.get("ok") else "error"
+                    print(
+                        f"[jobs-worker] provider sync {result.get('name', result.get('provider_id'))}: "
+                        f"{state} upstream={result.get('upstream_models')} "
+                        f"added={len(result.get('added') or [])} "
+                        f"retired={len(result.get('retired') or [])}",
+                        flush=True,
+                    )
+            except Exception as exc:  # scheduling never kills the loop
+                print(
+                    f"[jobs-worker] provider sync failed: "
+                    f"{type(exc).__name__}: {exc}",
+                    flush=True,
+                )
+            next_provider_sync = time.time() + 300.0
         if time.time() >= next_refresh_enqueue:
             try:
                 enqueued = enqueue_periodic_refresh(

@@ -1,14 +1,21 @@
 "use client";
 
 /**
- * Models — proveedores de IA + catálogo.
+ * Models — proveedores de IA + catálogo (spec 048).
  *
- * El proveedor del SaaS (Huawei Cloud MaaS) viene por defecto. El admin puede
- * añadir proveedores (endpoints OpenAI-compatible) y sus modelos aparecen
- * automáticamente en el catálogo y en el selector de las políticas.
- * La aprobación/acceso por política se gestiona en Policies, no aquí.
+ * Los modelos de la plataforma (filas `source = 'central'`) vienen de los
+ * proveedores que el proveedor del SaaS registra en su Provider Console: se
+ * sincronizan solos cada hora y sus precios salen de las tarifas publicadas
+ * por cada vendor. La organización no refresca ese catálogo ni sincroniza
+ * precios — solo aprueba modelos (Model access, en esta misma página) y, si
+ * su plan lo permite, añade proveedores propios (BYOK, endpoints
+ * OpenAI-compatible). El único refresco que puede pedir es el de esas
+ * conexiones: POST /api/models/catalog/refresh (spec 048 D-048-05).
+ * Los modelos retirados (status ≠ available) se ocultan por defecto y se
+ * muestran en gris con "Show retired"; el estado crudo nunca se muestra.
+ * Todo precio va en AI Credits por millón de tokens (spec 047).
  */
-import { useMemo, useState } from "react";
+import { useState } from "react";
 import { api, ApiError } from "@/lib/api-client";
 import { creditsNumber } from "@/lib/format";
 import { useApi } from "@/hooks/use-api";
@@ -20,15 +27,25 @@ import {
   CardHeader,
   Dialog,
   EmptyState,
+  ErrorState,
   Field,
   Input,
   Select,
+  Skeleton,
   Table,
   TableSkeleton,
   Td,
   Th,
   useToast,
 } from "@/components/ui";
+import { IconClock, IconModels, IconPlus, IconRefresh } from "@/components/icons";
+import {
+  isRetired,
+  notifyModelsChanged,
+  providerLabel,
+  uniqueProviderLabels,
+  useModelsChanged,
+} from "./models-page";
 
 interface ModelRow {
   model_name: string;
@@ -53,6 +70,28 @@ interface ConnectionRow {
 }
 interface ConnectionList { connections: ConnectionRow[] }
 
+/** POST /api/models/catalog/refresh with a connection_id
+ *  (discovery.refresh_connection). `stale` = models newly retired. */
+interface ConnectionRefresh {
+  discovered?: number;
+  stale?: number;
+  models?: string[];
+  error?: string;
+}
+
+/** POST /api/models/catalog/refresh without connection_id
+ *  (discovery.refresh_tenant): the organization's own connections, plus the
+ *  read-only status of the platform catalog, which syncs by itself. */
+interface ConnectionsRefresh {
+  central?: {
+    scope: "platform";
+    available: number;
+    last_synced_at: string | null;
+    automatic: boolean;
+  };
+  connections?: Record<string, ConnectionRefresh>;
+}
+
 const PROVIDER_PRESETS = [
   { key: "openai", label: "OpenAI", base_url: "https://api.openai.com/v1" },
   { key: "anthropic", label: "Anthropic", base_url: "https://api.anthropic.com/v1" },
@@ -60,14 +99,23 @@ const PROVIDER_PRESETS = [
   { key: "openrouter", label: "OpenRouter", base_url: "https://openrouter.ai/api/v1" },
   { key: "groq", label: "Groq", base_url: "https://api.groq.com/openai/v1" },
   { key: "deepseek", label: "DeepSeek", base_url: "https://api.deepseek.com/v1" },
-  { key: "custom", label: "Otro (OpenAI-compatible)", base_url: "" },
+  { key: "custom", label: "Other (OpenAI-compatible)", base_url: "" },
 ];
 
-function fmtTokens(n: number | null | undefined): string {
+/** Context window (model capacity, not consumption) → "128K" / "1M". */
+function fmtContext(n: number | null | undefined): string {
   if (n == null) return "—";
   if (n >= 1_000_000) return `${Math.round(n / 1_000_000)}M`;
   if (n >= 1_000) return `${Math.round(n / 1_000)}K`;
   return String(n);
+}
+
+function plural(n: number, word: string): string {
+  return `${n.toLocaleString("en-US")} ${word}${n === 1 ? "" : "s"}`;
+}
+
+function capitalize(value: string): string {
+  return value ? value.charAt(0).toUpperCase() + value.slice(1) : value;
 }
 
 export function ModelsOverviewPage() {
@@ -82,19 +130,36 @@ export function ModelsOverviewPage() {
   const [baseUrl, setBaseUrl] = useState("https://api.openai.com/v1");
   const [apiKey, setApiKey] = useState("");
   const [saving, setSaving] = useState(false);
-  const [syncingPrices, setSyncingPrices] = useState(false);
-  const [refreshingCatalog, setRefreshingCatalog] = useState(false);
+  // Refresco BYOK en curso: "all" (todas las conexiones) o el id de una.
+  const [refreshing, setRefreshing] = useState<string | null>(null);
+  const [showRetired, setShowRetired] = useState(false);
 
-  const providers = useMemo(() => {
-    const fromModels = new Set((models.data?.models ?? []).map((m) => m.provider));
-    return [...fromModels];
-  }, [models.data]);
+  // Model access (models-page) avisa al refrescar una conexión, y esta
+  // tarjeta a ella al añadir o refrescar: las dos se re-sincronizan.
+  useModelsChanged(models.refetch);
+  useModelsChanged(connections.refetch);
+
+  const allModels = models.data?.models ?? [];
+  const availableModels = allModels.filter((m) => !isRetired(m.status));
+  const retiredModels = allModels.filter((m) => isRetired(m.status));
+  // Disponibles primero; los retirados al final y solo si se piden.
+  const visibleModels = showRetired ? [...availableModels, ...retiredModels] : availableModels;
+
+  // Spec 048: modelos de la plataforma = filas source='central'. La tarjeta
+  // nombra sus proveedores con la etiqueta de las filas ("Huawei Cloud
+  // MaaS"), nunca una clave interna.
+  const platformRows = allModels.filter((m) => m.source === "central");
+  const platformAvailable = platformRows.filter((m) => !isRetired(m.status));
+  const platformLabels = uniqueProviderLabels(
+    (platformAvailable.length > 0 ? platformAvailable : platformRows).map((m) => m.provider),
+  );
 
   const llmConnections = (connections.data?.connections ?? []).filter((c) => c.kind === "llm");
+  const activeConnections = llmConnections.filter((c) => c.status === "active");
 
   async function addProvider() {
     if (!providerName.trim() || !baseUrl.trim() || !apiKey.trim()) {
-      push("error", "Nombre, Base URL y API key son obligatorios.");
+      push("error", "Name, base URL and API key are required.");
       return;
     }
     setSaving(true);
@@ -113,91 +178,87 @@ export function ModelsOverviewPage() {
         },
       });
       try {
-        const refreshed = await api<{ discovered?: number; models?: string[] }>("/api/models/catalog/refresh", {
+        const refreshed = await api<ConnectionRefresh>("/api/models/catalog/refresh", {
           method: "POST",
           body: { connection_id: created.id },
         });
         const count = refreshed.discovered ?? refreshed.models?.length ?? 0;
         push("success", count > 0
-          ? `Proveedor añadido. Se consultaron ${count} modelo(s) reales y ya están en el catálogo.`
-          : "Proveedor añadido, pero el fetch no devolvió modelos todavía — revisa la API key.");
+          ? `Provider added — ${plural(count, "model")} found and added to the catalog.`
+          : "Provider added, but it returned no models yet. Check the base URL and the API key.");
       } catch (refreshErr) {
         push("error", refreshErr instanceof ApiError
-          ? `Proveedor guardado, pero el fetch de modelos falló: ${refreshErr.message}`
-          : "Proveedor guardado, pero no se pudo consultar sus modelos ahora.");
+          ? `Provider saved, but fetching its models failed: ${refreshErr.message}`
+          : "Provider saved, but its models could not be fetched right now.");
       }
       setProviderOpen(false);
       setProviderName("");
       setApiKey("");
-      connections.refetch();
-      models.refetch();
+      notifyModelsChanged();
     } catch (cause) {
-      push("error", cause instanceof ApiError ? cause.message : "No se pudo añadir el proveedor.");
+      push("error", cause instanceof ApiError ? cause.message : "Could not add the provider.");
     } finally {
       setSaving(false);
     }
   }
 
-  async function refreshProvider(connectionId: string, name: string) {
+  /** Refresh one of the organization's own connections (real GET /models). */
+  async function refreshConnection(connectionId: string, name: string) {
+    setRefreshing(connectionId);
     try {
-      const refreshed = await api<{ discovered?: number; models?: string[] }>("/api/models/catalog/refresh", {
+      const refreshed = await api<ConnectionRefresh>("/api/models/catalog/refresh", {
         method: "POST",
         body: { connection_id: connectionId },
       });
       const count = refreshed.discovered ?? refreshed.models?.length ?? 0;
-      push("success", `${name}: ${count} modelo(s) consultados en vivo.`);
-      models.refetch();
+      const retired = refreshed.stale ?? 0;
+      push(
+        "success",
+        `${name}: ${plural(count, "model")} found` +
+          (retired > 0 ? `, ${retired.toLocaleString("en-US")} retired.` : "."),
+      );
+      notifyModelsChanged();
     } catch (cause) {
-      push("error", cause instanceof ApiError ? cause.message : `No se pudo actualizar ${name}.`);
+      push("error", cause instanceof ApiError ? cause.message : `Could not refresh ${name}.`);
+    } finally {
+      setRefreshing(null);
     }
   }
 
-  /** Refresca TODO el catálogo desde los proveedores (fetch real al gateway
-   * MaaS + cada conexión LLM). Un modelo nuevo de Huawei aparece aquí sin
-   * tocar código (mandato Miller: "si MaaS pone un modelo nuevo se agrega
-   * automático"). */
-  async function refreshCatalog() {
-    setRefreshingCatalog(true);
+  /** Refresh every active connection of the organization (spec 048
+   *  D-048-05). The platform catalog is not refreshed from here — the API
+   *  only reports its status (`central`): it syncs by itself every hour. */
+  async function refreshConnections() {
+    setRefreshing("all");
     try {
-      const r = await api<{
-        added?: string[];
-        central?: { gateway_models?: number; added?: string[] };
-      }>("/api/models/catalog/refresh", { method: "POST", body: {} });
-      const added = r.added ?? r.central?.added ?? [];
-      push(
-        "success",
-        added.length
-          ? `Catálogo actualizado. Modelo(s) nuevo(s): ${added.join(", ")}.`
-          : `Catálogo actualizado desde el gateway (${r.central?.gateway_models ?? 0} modelos upstream; sin novedades).`,
-      );
-      models.refetch();
+      const r = await api<ConnectionsRefresh>("/api/models/catalog/refresh", {
+        method: "POST",
+        body: {},
+      });
+      const results = Object.values(r.connections ?? {});
+      const ok = results.filter((c) => c.error === undefined);
+      const unreachable = results.length - ok.length;
+      const found = ok.reduce((acc, c) => acc + (c.discovered ?? 0), 0);
+      const retired = ok.reduce((acc, c) => acc + (c.stale ?? 0), 0);
+      const platform = r.central
+        ? ` ${plural(r.central.available, "platform model")} available — platform models sync automatically.`
+        : "";
+      if (results.length === 0) {
+        push("success", `You have no active connections to refresh.${platform}`);
+      } else {
+        push(
+          ok.length === 0 ? "error" : "success",
+          `Refreshed ${plural(ok.length, "connection")}: ${plural(found, "model")} found` +
+            (retired > 0 ? `, ${retired.toLocaleString("en-US")} retired` : "") +
+            (unreachable > 0 ? `; ${unreachable.toLocaleString("en-US")} unreachable` : "") +
+            `.${platform}`,
+        );
+      }
+      notifyModelsChanged();
     } catch (cause) {
-      push("error", cause instanceof ApiError ? cause.message : "No se pudo actualizar el catálogo.");
+      push("error", cause instanceof ApiError ? cause.message : "Could not refresh your connections.");
     } finally {
-      setRefreshingCatalog(false);
-    }
-  }
-
-  /** Fuerza el reload del cost map en LiteLLM y sincroniza los precios del
-   * catálogo que muestra esta pantalla — ambos leen la misma tabla real de
-   * huawei_pricing (nada hardcodeado en la UI). */
-  async function syncPrices() {
-    setSyncingPrices(true);
-    try {
-      const r = await api<{
-        reloaded: boolean;
-        models: number;
-        catalog?: { updated?: number };
-      }>("/api/models/pricing/sync", { method: "POST" });
-      push(
-        "success",
-        `Precios MaaS sincronizados: ${r.models} modelos en LiteLLM, ${r.catalog?.updated ?? 0} filas del catálogo actualizadas.`,
-      );
-      models.refetch();
-    } catch (cause) {
-      push("error", cause instanceof ApiError ? cause.message : "No se pudieron sincronizar los precios.");
-    } finally {
-      setSyncingPrices(false);
+      setRefreshing(null);
     }
   }
 
@@ -205,51 +266,68 @@ export function ModelsOverviewPage() {
     <div className="space-y-4">
       <Card>
         <CardHeader
-          title="Proveedores de IA"
-          description="El proveedor del SaaS viene configurado por defecto. Añade proveedores propios (OpenAI-compatible) cuando lo necesites."
+          title="AI providers"
+          description={
+            byokAllowed
+              ? "Platform models are managed by your platform provider. You can also add your own OpenAI-compatible providers."
+              : "Platform models are managed by your platform provider."
+          }
           actions={
             byokAllowed ? (
               <Button variant="primary" size="sm" onClick={() => setProviderOpen(true)}>
-                + Añadir proveedor
+                <IconPlus size={13} /> Add provider
               </Button>
             ) : (
-              <span className="text-xs text-muted">BYOK deshabilitado por el proveedor del SaaS</span>
+              <span className="text-xs text-muted">
+                Your own providers (BYOK) are disabled by your platform provider.
+              </span>
             )
           }
         />
         <CardBody>
           <div className="grid gap-3 md:grid-cols-2">
-            {providers.map((provider) => (
-              <div key={provider} className="rounded-lg border border-border-subtle p-4">
+            {models.loading ? (
+              <Skeleton className="h-24 rounded-lg" />
+            ) : (
+              <div className="rounded-lg border border-border-subtle p-4">
                 <div className="flex items-center justify-between gap-2">
-                  <p className="text-sm font-semibold">{provider}</p>
-                  <Badge tone={provider === "huawei_maas" ? "success" : "info"}>
-                    {provider === "huawei_maas" ? "Proveedor del SaaS · por defecto" : "Proveedor añadido"}
-                  </Badge>
+                  <p className="text-sm font-semibold">Platform models</p>
+                  <Badge tone="success">Included in your plan</Badge>
                 </div>
-                <p className="mt-1 text-xs text-muted">
-                  {provider === "huawei_maas"
-                    ? "Huawei Cloud ModelArts Studio — proveedor central de la plataforma."
-                    : "Endpoint OpenAI-compatible añadido por la organización."}
+                {platformLabels.length > 0 ? (
+                  <p className="mt-1 text-xs font-medium text-foreground">
+                    {platformLabels.join(" · ")}
+                  </p>
+                ) : null}
+                <p className="mt-1 flex items-center gap-1.5 text-xs text-muted">
+                  <IconClock size={13} className="shrink-0" />
+                  {platformRows.length > 0
+                    ? `${plural(platformAvailable.length, "model")} available · synced automatically every hour.`
+                    : "They appear here automatically once your platform provider publishes them."}
                 </p>
               </div>
-            ))}
+            )}
             {llmConnections.map((connection) => (
               <div key={connection.id} className="rounded-lg border border-border-subtle p-4">
                 <div className="flex items-center justify-between gap-2">
                   <p className="text-sm font-semibold">{connection.name}</p>
-                  <Badge tone={connection.status === "active" ? "success" : "neutral"}>{connection.status}</Badge>
+                  <Badge tone={connection.status === "active" ? "success" : "neutral"}>
+                    {capitalize(connection.status)}
+                  </Badge>
                 </div>
-                <p className="mt-1 break-all text-xs text-muted">
+                <p className="mt-1 text-xs text-muted">Your own provider (BYOK)</p>
+                <p className="mt-0.5 break-all text-xs text-muted">
                   {String(connection.metadata.base_url ?? "OpenAI-compatible")}
                 </p>
                 <Button
                   variant="secondary"
                   size="sm"
                   className="mt-2"
-                  onClick={() => void refreshProvider(connection.id, connection.name)}
+                  loading={refreshing === connection.id}
+                  disabled={refreshing !== null || connection.status !== "active"}
+                  onClick={() => void refreshConnection(connection.id, connection.name)}
                 >
-                  Actualizar modelos (fetch real)
+                  <IconRefresh size={13} /> Refresh models
                 </Button>
               </div>
             ))}
@@ -259,63 +337,100 @@ export function ModelsOverviewPage() {
 
       <Card>
         <CardHeader
-          title="Catálogo de modelos"
-          description="Modelos disponibles desde los proveedores. El acceso por usuario se define en las políticas."
+          title="Model catalog"
+          description="Models available to your organization, with prices in AI Credits per million tokens. Who can use each one is set in Model access and in your policies."
           actions={
             <div className="flex flex-wrap items-center gap-2">
-              <Button
-                variant="secondary"
-                size="sm"
-                loading={refreshingCatalog}
-                onClick={() => void refreshCatalog()}
-              >
-                Actualizar catálogo
-              </Button>
-              <Button
-                variant="secondary"
-                size="sm"
-                loading={syncingPrices}
-                onClick={() => void syncPrices()}
-              >
-                Sincronizar precios
-              </Button>
+              <span className="flex items-center gap-1.5 text-xs text-muted">
+                <IconClock size={13} className="shrink-0" />
+                Platform models sync automatically every hour.
+              </span>
+              {retiredModels.length > 0 ? (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  aria-pressed={showRetired}
+                  onClick={() => setShowRetired((shown) => !shown)}
+                >
+                  {showRetired ? "Hide retired" : `Show retired (${retiredModels.length})`}
+                </Button>
+              ) : null}
+              {activeConnections.length > 0 ? (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  loading={refreshing === "all"}
+                  disabled={refreshing !== null}
+                  onClick={() => void refreshConnections()}
+                >
+                  <IconRefresh size={13} /> Refresh my connections
+                </Button>
+              ) : null}
             </div>
           }
         />
         {models.loading ? (
-          <TableSkeleton rows={6} cols={6} />
+          <TableSkeleton rows={6} cols={7} />
         ) : models.error ? (
-          <EmptyState title="No se pudo cargar el catálogo" description={models.error.message} />
-        ) : (models.data?.models.length ?? 0) === 0 ? (
-          <EmptyState title="Sin modelos" description="Añade un proveedor para descubrir sus modelos." />
+          <ErrorState error={models.error} onRetry={models.refetch} context="GET /api/models" />
+        ) : allModels.length === 0 ? (
+          <EmptyState
+            icon={<IconModels size={18} />}
+            title="No models yet"
+            description={
+              byokAllowed
+                ? "Platform models appear here automatically once your platform provider publishes them. You can also add your own provider."
+                : "Platform models appear here automatically once your platform provider publishes them."
+            }
+          />
+        ) : visibleModels.length === 0 ? (
+          <EmptyState
+            icon={<IconModels size={18} />}
+            title="No models available right now"
+            description={`Retired models are hidden (${retiredModels.length}). Use “Show retired” to see them.`}
+          />
         ) : (
           <Table>
             <thead>
               <tr>
-                <Th>Modelo</Th>
-                <Th>Proveedor</Th>
-                <Th>Contexto</Th>
+                <Th>Model</Th>
+                <Th>Provider</Th>
+                <Th>Context</Th>
                 <Th>Input (credits / M)</Th>
                 <Th>Output (credits / M)</Th>
                 <Th>Cache hit (credits / M)</Th>
-                <Th>Estado</Th>
+                <Th>Status</Th>
               </tr>
             </thead>
             <tbody>
-              {models.data!.models.map((model) => (
-                <tr key={`${model.provider}-${model.model_name}`} className="hover:bg-surface-alt/50">
-                  <Td>
-                    <p className="text-sm font-medium">{model.display_name || model.model_name}</p>
-                    <p className="font-mono text-[11px] text-muted">{model.model_name}</p>
-                  </Td>
-                  <Td className="text-xs">{model.provider}</Td>
-                  <Td className="text-xs">{fmtTokens(model.context_tokens)}</Td>
-                  <Td className="text-xs">{creditsNumber(model.input_price_credits_per_m)}</Td>
-                  <Td className="text-xs">{creditsNumber(model.output_price_credits_per_m)}</Td>
-                  <Td className="text-xs">{creditsNumber(model.cache_read_price_credits_per_m)}</Td>
-                  <Td><Badge tone={model.status === "available" ? "success" : "neutral"}>{model.status}</Badge></Td>
-                </tr>
-              ))}
+              {visibleModels.map((model) => {
+                const retired = isRetired(model.status);
+                return (
+                  <tr
+                    key={`${model.provider}-${model.model_name}`}
+                    className={`hover:bg-surface-alt/50 ${retired ? "opacity-60" : ""}`}
+                  >
+                    <Td>
+                      <p className="text-sm font-medium">{model.display_name || model.model_name}</p>
+                      <p className="font-mono text-[11px] text-muted">{model.model_name}</p>
+                    </Td>
+                    <Td className="text-xs">{providerLabel(model.provider)}</Td>
+                    <Td className="text-xs">{fmtContext(model.context_tokens)}</Td>
+                    <Td className="text-xs">{creditsNumber(model.input_price_credits_per_m)}</Td>
+                    <Td className="text-xs">{creditsNumber(model.output_price_credits_per_m)}</Td>
+                    <Td className="text-xs">{creditsNumber(model.cache_read_price_credits_per_m)}</Td>
+                    <Td>
+                      {retired ? (
+                        <span title="Its provider no longer offers this model, so it can't be used.">
+                          <Badge tone="neutral">Retired</Badge>
+                        </span>
+                      ) : (
+                        <Badge tone="success">Available</Badge>
+                      )}
+                    </Td>
+                  </tr>
+                );
+              })}
             </tbody>
           </Table>
         )}
@@ -324,17 +439,17 @@ export function ModelsOverviewPage() {
       <Dialog
         open={providerOpen}
         onClose={() => setProviderOpen(false)}
-        title="Añadir proveedor de IA"
-        description="Endpoint OpenAI-compatible. La API key se guarda cifrada en el vault."
+        title="Add AI provider"
+        description="OpenAI-compatible endpoint. The API key is stored encrypted in the vault."
         footer={
           <div className="flex justify-end gap-2">
-            <Button variant="ghost" size="sm" onClick={() => setProviderOpen(false)}>Cancelar</Button>
-            <Button variant="primary" size="sm" loading={saving} onClick={() => void addProvider()}>Guardar proveedor</Button>
+            <Button variant="ghost" size="sm" onClick={() => setProviderOpen(false)}>Cancel</Button>
+            <Button variant="primary" size="sm" loading={saving} onClick={() => void addProvider()}>Save provider</Button>
           </div>
         }
       >
         <div className="space-y-4">
-          <Field label="Proveedor" htmlFor="provider-preset">
+          <Field label="Provider" htmlFor="provider-preset">
             <Select
               id="provider-preset"
               value={providerKind}
@@ -352,7 +467,7 @@ export function ModelsOverviewPage() {
               ))}
             </Select>
           </Field>
-          <Field label="Nombre" htmlFor="provider-name">
+          <Field label="Name" htmlFor="provider-name">
             <Input id="provider-name" value={providerName} onChange={(e) => setProviderName(e.target.value)} placeholder="OpenAI" />
           </Field>
           <Field label="Base URL" htmlFor="provider-url">
@@ -362,7 +477,7 @@ export function ModelsOverviewPage() {
             <Input id="provider-key" type="password" value={apiKey} onChange={(e) => setApiKey(e.target.value)} autoComplete="new-password" />
           </Field>
           <p className="text-[11px] text-muted">
-            Al guardar se consultará <code>GET /models</code> del proveedor y sus modelos aparecerán aquí y en las políticas.
+            When you save, the provider&apos;s <code>GET /models</code> is queried and its models appear here and in your policies.
           </p>
         </div>
       </Dialog>

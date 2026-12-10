@@ -1,8 +1,11 @@
 /**
- * Sección "Model Providers" del Provider Console (spec 036 + 043, mandato
- * Miller): tarjetas estilo Dify con test connection real, gating BYOK por
- * cliente. Server component: fetch real a GET /api/admin/model-providers +
- * GET /api/admin/tenants + GET /api/admin/model-providers/byok-policy.
+ * Model Providers (spec 036 → 048): the platform's AI APIs.
+ *
+ * The provider registers each API once (Huawei Cloud MaaS, OpenAI, DeepSeek or
+ * any OpenAI-compatible endpoint). Its models feed the platform catalog of
+ * every organization — each one approves the models it wants — and stay in
+ * sync automatically, priced from what each vendor publishes (D-048-11). Server component: real GET /api/admin/model-providers
+ * (+ the BYOK gating per client, spec 043).
  */
 import type { Metadata } from "next";
 import { redirect } from "next/navigation";
@@ -11,7 +14,7 @@ import { getProviderToken } from "@/lib/provider-session";
 import type {
   ByokPolicyEntry,
   ModelProviderListResponse,
-  TenantListResponse,
+  PriceSourceStatus,
 } from "@/lib/types";
 import { ProvidersClient } from "./providers-client";
 
@@ -24,16 +27,13 @@ export default async function ModelProvidersPage() {
   if (!token) redirect("/login");
 
   let providers: ModelProviderListResponse["providers"] = [];
-  let tenants: { id: string; slug: string; name: string; status: string }[] = [];
   let byokPolicy: ByokPolicyEntry[] = [];
+  let priceSources: PriceSourceStatus[] = [];
   let creditsPerUsd: number | null = null;
   let error: { status: number; reason: string; message: string } | null = null;
   try {
-    const [list, tenantList, byokRes] = await Promise.all([
+    const [list, byokRes] = await Promise.all([
       api<ModelProviderListResponse>("/api/admin/model-providers", {
-        bearer: token,
-      }),
-      api<TenantListResponse>("/api/admin/tenants?status=active", {
         bearer: token,
       }),
       api<{ tenants: ByokPolicyEntry[] }>(
@@ -42,15 +42,10 @@ export default async function ModelProvidersPage() {
       ).catch(() => ({ tenants: [] as ByokPolicyEntry[] })),
     ]);
     providers = list.providers;
-    tenants = tenantList.tenants.map((t) => ({
-      id: t.id,
-      slug: t.slug,
-      name: t.name,
-      status: t.status,
-    }));
+    priceSources = list.price_sources ?? [];
     byokPolicy = byokRes.tenants;
-    // Spec 047: AI Credits rate, to show catalog prices in both units.
-    creditsPerUsd = tenantList.ai_credits?.credits_per_usd ?? null;
+    // Spec 047: AI Credits rate, to show every price in both units.
+    creditsPerUsd = list.ai_credits?.credits_per_usd ?? null;
   } catch (cause) {
     if (cause instanceof ApiError && cause.status === 401) redirect("/login");
     error =
@@ -70,7 +65,7 @@ export default async function ModelProvidersPage() {
   return (
     <ProvidersClient
       initialProviders={providers}
-      tenants={tenants}
+      initialPriceSources={priceSources}
       byokPolicy={byokPolicy}
       creditsPerUsd={creditsPerUsd}
       error={error}

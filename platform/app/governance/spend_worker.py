@@ -92,6 +92,11 @@ def build_entries(
     """Group spend logs by tenant, resolving tenant/user per log."""
     by_tenant: dict[str, list[RawSpend]] = {}
     for log in logs:
+        if (not (log.model or "").strip() and not log.tokens_in
+                and not log.tokens_out and not log.spend_usd):
+            # Spec 048 (D-048-09): the gateway also logs refused calls (no
+            # model, no tokens, no cost) — not consumption, not a request.
+            continue
         tenant_id = log.tenant_id
         user_id = log.user_id
         if not tenant_id or not user_id:
