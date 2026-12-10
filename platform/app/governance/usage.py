@@ -38,7 +38,7 @@ from .budgets import _cents_out, today
 # audit.EXPORT_ROW_CAP): un CSV de usage no es un respaldo del ledger.
 EXPORT_ROW_CAP = 50_000
 
-_PERIODS = ("today", "7d", "30d", "custom")
+_PERIODS = ("today", "7d", "30d", "month", "custom")
 _MODES = ("central", "byok")
 
 
@@ -66,6 +66,8 @@ def resolve_window(
     if period == "30d":
         return {"kind": period, "from": day - timedelta(days=29),
                 "to": day}
+    if period == "month":
+        return {"kind": period, "from": day.replace(day=1), "to": day}
     if period == "custom":
         if not from_ or not to:
             raise validation_failed(
@@ -99,6 +101,11 @@ def _where(
     clauses = [
         "l.occurred_at::date >= :from_d",
         "l.occurred_at::date <= :to_d",
+        # Spec 048 (D-048-09): a rejected attempt (no model, no tokens, no
+        # cost — the gateway logs refused calls too) is not consumption.
+        "NOT (COALESCE(l.model_name, '') = '' "
+        "AND COALESCE(l.tokens_in, 0) = 0 AND COALESCE(l.tokens_out, 0) = 0 "
+        "AND COALESCE(l.cost_base_cents, 0) = 0)",
     ]
     params: dict = {"from_d": window["from"], "to_d": window["to"]}
     if scope_depts is not None:
@@ -142,8 +149,6 @@ def aggregate(
     )
     totals = conn.execute(text(
         "SELECT count(*) AS requests, "
-        "COALESCE(SUM(l.tokens_in), 0) AS tokens_in, "
-        "COALESCE(SUM(l.tokens_out), 0) AS tokens_out, "
         "COALESCE(SUM(l.cost_base_cents), 0) AS cost_base_cents, "
         "COALESCE(SUM(l.cost_billed_cents), 0) AS cost_billed_cents "
         f"FROM spend_ledger l WHERE {where}"
@@ -153,8 +158,6 @@ def aggregate(
         "SELECT l.user_id, u.email, u.display_name, "
         "l.department_id, d.name AS department_name, "
         "count(*) AS requests, "
-        "COALESCE(SUM(l.tokens_in), 0) AS tokens_in, "
-        "COALESCE(SUM(l.tokens_out), 0) AS tokens_out, "
         "COALESCE(SUM(l.cost_base_cents), 0) AS cost_base_cents, "
         "COALESCE(SUM(l.cost_billed_cents), 0) AS cost_billed_cents, "
         "count(*) FILTER (WHERE l.mode = 'central') AS central_requests, "
@@ -199,8 +202,6 @@ def aggregate(
             ),
             "department_name": r["department_name"],
             "requests": r["requests"],
-            "tokens_in": r["tokens_in"],
-            "tokens_out": r["tokens_out"],
             "cost_base_cents": _cents_out(r["cost_base_cents"]),
             "cost_billed_cents": _cents_out(r["cost_billed_cents"]),
             "central_requests": r["central_requests"],
@@ -218,8 +219,6 @@ def aggregate(
         "filters": {"user_id": user_id, "model": model, "mode": mode},
         "totals": {
             "requests": totals["requests"],
-            "tokens_in": totals["tokens_in"],
-            "tokens_out": totals["tokens_out"],
             "cost_base_cents": _cents_out(totals["cost_base_cents"]),
             "cost_billed_cents": _cents_out(totals["cost_billed_cents"]),
         },
@@ -245,8 +244,7 @@ def requests_page(
     rows = conn.execute(text(
         "SELECT l.request_id, l.occurred_at, l.user_id, u.email, "
         "u.display_name, l.department_id, l.model_name, l.mode, "
-        "l.tokens_in, l.tokens_out, l.cost_base_cents, "
-        "l.cost_billed_cents " + _user_join(where) +
+        "l.cost_base_cents, l.cost_billed_cents " + _user_join(where) +
         " ORDER BY l.occurred_at DESC, l.request_id "
         "LIMIT :limit OFFSET :offset"
     ), {**params, "limit": limit, "offset": offset}).mappings().all()
@@ -269,8 +267,6 @@ def requests_page(
                 ),
                 "model_name": r["model_name"],
                 "mode": r["mode"],
-                "tokens_in": r["tokens_in"],
-                "tokens_out": r["tokens_out"],
                 "cost_base_cents": _cents_out(r["cost_base_cents"]),
                 "cost_billed_cents": _cents_out(r["cost_billed_cents"]),
             }
@@ -281,15 +277,15 @@ def requests_page(
 
 # --- REQ-USG-003 — export CSV -----------------------------------------------------
 
-# Columns per level (spec 047: AI Credits of the billed amount, no USD). The
+# Columns per level (spec 047: AI Credits of the billed amount, no USD;
+# spec 048 D-048-08: no token counters — those are the provider's). The
 # header is written even for an empty window, so an export always says what
 # it would contain.
 EXPORT_COLUMNS = {
     "users": ("user_id", "email", "display_name", "department", "requests",
-              "tokens_in", "tokens_out", "credits", "models"),
+              "credits", "models"),
     "requests": ("request_id", "occurred_at", "email", "display_name",
-                 "department_id", "model_name", "mode", "tokens_in",
-                 "tokens_out", "credits"),
+                 "department_id", "model_name", "mode", "credits"),
 }
 
 def export_rows(
@@ -310,8 +306,6 @@ def export_rows(
                 "display_name": u["display_name"],
                 "department": u["department_name"] or "",
                 "requests": u["requests"],
-                "tokens_in": u["tokens_in"],
-                "tokens_out": u["tokens_out"],
                 # Spec 047 (D-047-05): the organization's CSV is in AI
                 # Credits of the billed amount — no USD, no provider base cost.
                 "credits": _credits_text(u["cost_billed_cents"], 2),
@@ -337,8 +331,6 @@ def export_rows(
                 "department_id": r["department_id"] or "",
                 "model_name": r["model_name"],
                 "mode": r["mode"],
-                "tokens_in": r["tokens_in"],
-                "tokens_out": r["tokens_out"],
                 "credits": _credits_text(r["cost_billed_cents"], 4),
             }
             for r in page["requests"][:EXPORT_ROW_CAP]
@@ -346,6 +338,62 @@ def export_rows(
     raise validation_failed(
         f"Unknown export level: {level!r} (expected users or requests)."
     )
+
+
+# --- Spec 048 (D-048-08) — the provider's view of a tenant's usage ----------------
+
+def provider_model_usage(conn: Connection, *, window: dict) -> dict:
+    """Usage of ONE tenant per model for the provider: requests, tokens in /
+    out, base cost (what the platform pays) and billed amount (what the
+    organization is charged) in USD cents plus its AI Credits. Runs in the
+    tenant's scope (RLS); the organization never reads token counters."""
+    where, params = _where(
+        window, scope_depts=None, user_id=None, model=None, mode=None,
+    )
+    rows = conn.execute(text(
+        "SELECT l.model_name, l.mode, count(*) AS requests, "
+        "COALESCE(SUM(l.tokens_in), 0) AS tokens_in, "
+        "COALESCE(SUM(l.tokens_out), 0) AS tokens_out, "
+        "COALESCE(SUM(l.cost_base_cents), 0) AS cost_base_cents, "
+        "COALESCE(SUM(l.cost_billed_cents), 0) AS cost_billed_cents "
+        f"FROM spend_ledger l WHERE {where} "
+        "GROUP BY l.model_name, l.mode "
+        "ORDER BY cost_billed_cents DESC, requests DESC, l.model_name"
+    ), params).mappings().all()
+
+    def _entry(r) -> dict:
+        billed = _cents_out(r["cost_billed_cents"])
+        return {
+            "requests": int(r["requests"]),
+            "tokens_in": int(r["tokens_in"]),
+            "tokens_out": int(r["tokens_out"]),
+            "cost_base_cents": _cents_out(r["cost_base_cents"]),
+            "cost_billed_cents": billed,
+            "cost_billed_credits": credits.credits_from_cents(billed),
+        }
+
+    models = [
+        {"model_name": r["model_name"] or "(unknown)", "mode": r["mode"],
+         **_entry(r)}
+        for r in rows
+    ]
+    totals = _entry({
+        "requests": sum(m["requests"] for m in models),
+        "tokens_in": sum(m["tokens_in"] for m in models),
+        "tokens_out": sum(m["tokens_out"] for m in models),
+        "cost_base_cents": sum(Decimal(str(r["cost_base_cents"])) for r in rows),
+        "cost_billed_cents": sum(Decimal(str(r["cost_billed_cents"])) for r in rows),
+    })
+    return {
+        "period": {
+            "kind": window["kind"],
+            "from": window["from"].isoformat(),
+            "to": window["to"].isoformat(),
+        },
+        "totals": totals,
+        "models": models,
+        "ai_credits": credits.equivalences(),
+    }
 
 
 def _credits_text(cents: Decimal | int | float, places: int) -> str:

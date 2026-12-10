@@ -54,8 +54,9 @@ class FakeOpenAIUpstream:
     """DECLARED TEST DOUBLE: real HTTP server implementing the documented
     OpenAI-compatible ``GET /v1/models`` contract (bearer auth)."""
 
-    def __init__(self, models: list[str]):
+    def __init__(self, models: list[str], secret: str = UPSTREAM_SECRET):
         self.models = list(models)
+        self.secret = secret
         self.seen_auth: list[str] = []
         outer = self
 
@@ -63,7 +64,7 @@ class FakeOpenAIUpstream:
             def do_GET(self):  # noqa: N802
                 auth = self.headers.get("Authorization", "")
                 outer.seen_auth.append(auth)
-                if auth != f"Bearer {UPSTREAM_SECRET}":
+                if auth != f"Bearer {outer.secret}":
                     self._json(401, {"error": {"message": "Invalid key"}})
                     return
                 if self.path.rstrip("/").endswith("/models"):
@@ -355,32 +356,31 @@ def test_composite_gate_connection_policy(client, idp, upstream, litellm_fake):
 # AC-032-03 — refresh global + central sync + job periódico
 # ---------------------------------------------------------------------------
 
-def test_global_refresh_and_central_sync(client, idp, upstream, litellm_fake):
+def test_global_refresh_connections_and_platform_status(
+    client, idp, upstream, litellm_fake
+):
+    """Spec 048 (D-048-05): an organization's global refresh covers ITS llm
+    connections; the platform catalog is synced by the platform (once, for
+    everyone) and the organization only reads its status."""
     alice = mint(client, idp, "alice")
     cid = _create_llm_connection(client, alice, upstream).json()["connection_id"]
     _put_policy(client, alice, "/api/policies/org",
                 "allowed_connections", ["*", cid])
 
-    # Central drift: the gateway stops routing glm-5.1. The double's
-    # /v1/models lists prices ∪ registered models, so seed all live
-    # central deployments first (spec 018 §5 catalog: qwen3-32b is
-    # retired-stale in the seed and the gateway does NOT route it) and
-    # then drop one.
-    litellm_fake.prices = {
-        "glm-5.3": (140, 440), "glm-5.2": (140, 440), "glm-5.1": (107.8, 377.4),
-        "deepseek-v4.1-flash-1017": (30, 120),
-        "deepseek-v4.1-flash": (30, 120), "deepseek-v4-flash": (13.5, 27),
-    }
-    litellm_fake.prices.pop("glm-5.1")
     resp = _refresh(client, alice)  # global
     assert resp.status_code == 200, resp.text
     result = resp.json()
-    assert result["central"]["stale"] == 1, result
+    central = result["central"]
+    assert central["scope"] == "platform" and central["automatic"] is True
+    assert isinstance(central["available"], int) and central["available"] >= 1
+    assert "providers" not in result  # no per-tenant provider leg any more
     assert cid in result["connections"], result
     resp = client.get("/api/models", headers=bearer_headers(alice))
     statuses = {m["model_name"]: m["status"] for m in resp.json()["models"]}
-    assert statuses["glm-5.1"] == "stale"
     assert statuses[f"byok:{cid}:mini-chat-8k"] == "available"
+    # The tenant refresh never touches platform rows: glm-5.1 (seeded
+    # available, not routed by the double) stays available.
+    assert statuses["glm-5.1"] == "available"
 
     # Non-admin cannot refresh
     carol = mint(client, idp, "carol")
@@ -402,15 +402,12 @@ def test_periodic_refresh_job_idempotent(client, idp, upstream):
     first = jobs_worker.enqueue_periodic_refresh(engine, migrator, 6.0)
     second = jobs_worker.enqueue_periodic_refresh(engine, migrator, 6.0)
     try:
-        # Spec 018 §5 (D-018-07): the refresh covers EVERY active tenant
-        # (both seeded tenants are active — central drift affects all of
-        # them), not only those with llm connections (spec 032 behavior).
-        # t_e000bf40: el conteo EXACTO de tenants activos no es el AC (el
-        # AC es cobertura de todos + idempotencia por ventana) y acopla
-        # con el orden de la suite: las e2e dejan tenants activos y
-        # first llega a 6 en suite completa (vs 2 aislado). Lo robusto:
-        # misma ventana → mismo conteo, y al menos los 2 sembrados.
-        assert first == second and first >= 2, (first, second)
+        # Spec 048 (D-048-05): only tenants WITH llm connections get a
+        # periodic refresh (the platform catalog syncs once for everyone).
+        # t_e000bf40: the exact count depends on the suite order (other
+        # modules leave connections behind) — same window → same count, and
+        # at least tenant A (which has one now).
+        assert first == second and first >= 1, (first, second)
         # Idempotent per window: exactly ONE pending refresh job for tenant A
         with psycopg.connect(APP_DSN) as conn:
             with conn.cursor() as cur:
@@ -521,154 +518,3 @@ def test_byok_models_are_tenant_isolated(client, idp, upstream):
                 "WHERE source = 'byok' AND connection_id = %s::uuid",
                 (cid,))
             assert cur.fetchone()[0] == 2
-
-
-# ---------------------------------------------------------------------------
-# AC-018-07 (spec 018 §5, D-018-07) — central sync against the LIVE upstream
-# ---------------------------------------------------------------------------
-
-def _reset_central_catalog() -> None:
-    """Session-DB hygiene for the GLOBAL central catalog: restore the
-    seeded state (spec 018 §5: 6 available + qwen3-32b stale) so tests
-    asserting the exact catalog set stay order-independent."""
-    with psycopg.connect(APP_DSN) as conn:
-        with conn.cursor() as cur:
-            cur.execute("SELECT set_config('app.tenant_id', %s, false)",
-                        (TENANT_A,))
-            cur.execute(
-                "DELETE FROM catalog.model_catalog "
-                "WHERE model_name = 'glm-6-preview' AND source = 'central'"
-            )
-            cur.execute(
-                "UPDATE catalog.model_catalog SET status = 'available' "
-                "WHERE model_name = 'glm-5.1' AND source = 'central'"
-            )
-            cur.execute(
-                "UPDATE catalog.model_catalog SET status = 'stale' "
-                "WHERE model_name = 'qwen3-32b' AND source = 'central'"
-            )
-        conn.commit()
-
-
-def test_central_sync_against_live_upstream(
-    client, idp, upstream, litellm_fake, monkeypatch
-):
-    """The live ``GET {MAAS}/models`` is the authoritative source for the
-    SET of central models (spec 018 §5, GAP M-2):
-
-    - retirement: a model absent upstream goes ``stale`` EVEN IF the
-      gateway still routes it (the gateway would forward straight into an
-      upstream 404 — the exact GAP M-2 failure mode);
-    - alta: a new upstream deployment lands in the catalog as central
-      ``available`` with NULL pricing (unknown until a doc-stamped
-      migration) AND is registered in the gateway so it routes at once;
-    - restore: a stale model that reappears upstream AND is routed comes
-      back to ``available``; one that is still absent upstream does NOT.
-    """
-    from types import SimpleNamespace
-
-    import app.models.discovery as discovery_mod
-    from app.config import get_settings as _real_settings
-
-    alice = mint(client, idp, "alice")
-
-    # The gateway routes EVERYTHING — including qwen3-32b (stale in the
-    # seed since migration 0026) and glm-5.1. Without the upstream leg the
-    # routing check alone would keep/restore both.
-    saved_prices = dict(litellm_fake.prices)  # t_e000bf40: higiene de sesión
-    litellm_fake.prices = {
-        "glm-5.3": (140, 440), "glm-5.2": (140, 440), "glm-5.1": (107.8, 377.4),
-        "deepseek-v4.1-flash-1017": (30, 120),
-        "deepseek-v4.1-flash": (30, 120), "deepseek-v4-flash": (13.5, 27),
-        "qwen3-32b": (27, 269.5),
-    }
-    # The LIVE upstream serves a drifted set: qwen3-32b retired (GAP M-2),
-    # glm-5.1 retired too, and a brand-new deployment appeared.
-    upstream.models = [
-        "glm-5.3", "glm-5.2", "deepseek-v4.1-flash-1017",
-        "deepseek-v4.1-flash", "deepseek-v4-flash", "glm-6-preview",
-    ]
-    real = _real_settings()
-    monkeypatch.setattr(
-        discovery_mod, "get_settings",
-        lambda: SimpleNamespace(
-            maas_endpoint=upstream.base_url, maas_api_key=UPSTREAM_SECRET,
-            database_url=real.database_url,
-        ),
-    )
-
-    # Order independence: earlier tests in this file (e.g. the central
-    # drift in test_global_refresh_and_central_sync) may have marked
-    # glm-5.1 stale — reset to the seeded state first.
-    _reset_central_catalog()
-
-    resp = _refresh(client, alice)  # global: no llm connections -> central
-    try:
-        assert resp.status_code == 200, resp.text
-        central = resp.json()["central"]
-        # glm-5.1 (available, absent upstream) -> stale. qwen3-32b was
-        # already stale in the seed — it STAYS stale even though the
-        # gateway routes it.
-        assert central["stale"] == 1, central
-        assert central["restored"] == 0, central
-        assert central["added"] == ["glm-6-preview"], central
-        assert central["upstream_models"] == 6, central
-
-        resp = client.get("/api/models", headers=bearer_headers(alice))
-        rows = {m["model_name"]: m for m in resp.json()["models"]}
-        assert rows["qwen3-32b"]["status"] == "stale"
-        assert rows["glm-5.1"]["status"] == "stale"
-        # Alta: new deployment — central, available, NULL pricing (unknown
-        # until a doc-stamped migration) and registered in the gateway.
-        new = rows["glm-6-preview"]
-        assert new["status"] == "available" and new["source"] == "central"
-        assert new["input_price_credits_per_m"] is None
-        assert new["output_price_credits_per_m"] is None
-        assert "glm-6-preview" in litellm_fake.models
-
-        # The retired model is no longer effective (fail-closed): verify 403.
-        resp = client.post("/api/models/verify",
-                           json={"model_name": "qwen3-32b"},
-                           headers=bearer_headers(alice))
-        assert resp.status_code == 403, resp.text
-
-        # Audit payload reports the drift (no keys — higiene D-GOV-12).
-        with psycopg.connect(APP_DSN) as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT set_config('app.tenant_id', %s, false)",
-                            (TENANT_A,))
-                cur.execute(
-                    "SELECT payload FROM audit_log "
-                    "WHERE action = 'model.catalog_refreshed' "
-                    "ORDER BY id DESC LIMIT 1")
-                payload = cur.fetchone()[0]
-        assert payload["scope"] == "central"
-        assert payload["added"] == ["glm-6-preview"]
-        assert "maas_api_key" not in json.dumps(payload)
-
-        # Restore leg: glm-5.1 reappears upstream -> available again;
-        # qwen3-32b (still absent upstream) stays stale.
-        upstream.models = [
-            "glm-5.3", "glm-5.2", "glm-5.1", "deepseek-v4.1-flash-1017",
-            "deepseek-v4.1-flash", "deepseek-v4-flash", "glm-6-preview",
-        ]
-        resp = _refresh(client, alice)
-        assert resp.status_code == 200, resp.text
-        central = resp.json()["central"]
-        assert central["restored"] == 1, central
-        assert central["stale"] == 0, central
-        assert central["added"] == [], central
-        resp = client.get("/api/models", headers=bearer_headers(alice))
-        rows = {m["model_name"]: m for m in resp.json()["models"]}
-        assert rows["glm-5.1"]["status"] == "available"
-        assert rows["qwen3-32b"]["status"] == "stale"
-    finally:
-        _reset_central_catalog()
-        # t_e000bf40: el doble es session-scoped y su dict `prices`
-        # define qué "rutea" el gateway (/v1/models = prices ∪ models).
-        # Sin esta restauración, qwen3-32b queda rutreado el resto de la
-        # sesión y cualquier refresh posterior con TRUST_MAAS_ENDPOINT
-        # vacío (usable = routed, app/models/discovery.py) lo RESTAURA a
-        # 'available' — exactamente el fail intermitente de
-        # test_model_access::test_access_overview en suite completa.
-        litellm_fake.prices = saved_prices

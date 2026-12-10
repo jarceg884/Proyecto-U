@@ -1,29 +1,35 @@
-"""Spec 036 — Model providers operados por el provider (repro Miller t_64e645c1).
+"""Spec 048 — Model Providers of the platform (Provider Console).
 
-Dobles DECLARADOS (D-GOV-15, mismo patrón que spec 032):
-  - ``FakeOpenAIUpstream`` (reutilizado de test_dynamic_discovery): servidor
-    HTTP real con el contrato OpenAI-compatible ``GET /v1/models`` — el
-    discovery del proveedor hace HTTP real contra él; la evidencia live
-    (AC-036-08) usa MaaS real (scripts/evidence_model_providers.py).
-  - ``litellm_fake`` (conftest): gateway con /model/new, /model/delete,
-    /model/info — las rutas compartidas por tenant se registran/bajan ahí.
+The provider registers its API (MaaS or any OpenAI-compatible endpoint) once;
+its models feed the CENTRAL catalog for every organization, stay in sync on
+their own and each organization approves the ones it wants.
 
-Criterios de aceptación (DB efímera canónica, seeds A/B del conftest):
-  - AC-036-01: alta de proveedor con key en envelope (ninguna respuesta ni
-    audit lleva la key); 409 duplicado; 422 base_url/precios; listado sin
-    material de key.
-  - AC-036-02: refresh = fetch REAL → filas source='provider' SOLO para los
-    tenants habilitados; registro compartido en el gateway.
-  - AC-036-03: habilitar = incluido por defecto (aprobación org mode=
-    'provider' sin tocar revocaciones previas); deshabilitar → stale +
-    verify 403; una revocación org NO se re-aprueba al re-habilitar.
-  - AC-036-04: 401/403 data-driven (providers.manage); audit del operador
-    (ops.provider_audit) + audit del tenant, sin keys.
-  - AC-036-05: el refresh global del tenant incluye la pata providers.
-  - AC-036-07: RLS — el tenant B no ve los modelos-provider del tenant A.
+Declared doubles (D-GOV-15, same pattern as spec 032/036):
+  - ``FakeOpenAIUpstream`` (test_dynamic_discovery): a real HTTP server with
+    the OpenAI-compatible ``GET /v1/models`` contract and bearer auth — every
+    sync is a real HTTP fetch against it. Live evidence runs against MaaS.
+  - ``litellm_fake`` (conftest): gateway with /model/new, /model/delete,
+    /model/info.
+
+Acceptance criteria (ephemeral canonical DB, seeds A/B of the conftest):
+  - AC-048-01: create = immediate sync; the models are central rows of the
+    provider, visible to EVERY organization, not approved until an admin
+    approves them; one gateway route each with the provider key; the key is
+    in no response nor audit payload.
+  - AC-048-02: drift — a vanished model goes stale and loses its route, a
+    returning one is restored, a new one is added; the scheduled sync only
+    runs when due; a failed fetch is recorded and retires nothing.
+  - AC-048-03: key rotation — a key that does not work is refused (nothing
+    saved); a good one rebuilds every route with the new key.
+  - D-048-02/03/07: name collisions, price resolution, suspend/reactivate,
+    delete (typed confirmation, rows + approvals kept, re-registering adopts
+    them), data-driven permission, per-organization endpoints gone (410).
+  - D-048-06: a central row without provider (pre-048 MaaS) is adopted under
+    its own name and keeps its published price (route priced by the cost map).
 """
 import json
 import uuid
+from types import SimpleNamespace
 
 import psycopg
 import pytest
@@ -31,7 +37,6 @@ import pytest
 from conftest import (
     ADMIN_DSN,
     DEPT_A1,
-    SUBS,
     TENANT_A,
     TENANT_B,
     TEST_DB,
@@ -43,55 +48,73 @@ from test_dynamic_discovery import FakeOpenAIUpstream, UPSTREAM_SECRET
 
 PROVIDER = {"Authorization": "Bearer test-provider-token"}
 BAD = {"Authorization": "Bearer wrong-token"}
+BASE = "/api/admin/model-providers"
 
-APP_DSN = (
-    "host=127.0.0.1 port=55432 user=trust_app password=trust_app_dev "
-    f"dbname={TEST_DB}"
-)
+
+def _admin():
+    return psycopg.connect(ADMIN_DSN.format(db=TEST_DB))
 
 
 @pytest.fixture()
-def upstream():
-    server = FakeOpenAIUpstream(["prov-chat-8k", "prov-reason-32k"])
-    yield server
-    server.shutdown()
+def lab(litellm_fake):
+    """Unique model ids per test + full cleanup of what the test created.
 
+    Central rows are GLOBAL: a leftover provider model would change the exact
+    catalog sets other suites assert (test_model_access & co.)."""
+    tag = uuid.uuid4().hex[:8]
+    servers: list[FakeOpenAIUpstream] = []
 
-def _create_provider(client, upstream, *, name=None, base_url=None,
-                     api_key=UPSTREAM_SECRET, prices=(100, 200)):
-    return client.post(
-        "/api/admin/model-providers",
-        json={
-            "name": name or f"acme-{uuid.uuid4().hex[:8]}",
-            "base_url": base_url or upstream.base_url,
-            "api_key": api_key,
-            "input_price_cents_per_m": prices[0],
-            "output_price_cents_per_m": prices[1],
-        },
-        headers=PROVIDER,
+    def upstream(*names, secret=UPSTREAM_SECRET):
+        server = FakeOpenAIUpstream([f"t{tag}-{n}" for n in names], secret=secret)
+        servers.append(server)
+        return server
+
+    state = SimpleNamespace(
+        tag=tag,
+        upstream=upstream,
+        model=lambda n: f"t{tag}-{n}",
+        name=lambda n="acme": f"{n}-{tag}",
     )
+    yield state
+    for server in servers:
+        server.shutdown()
+    with _admin() as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT id FROM catalog.model_catalog "
+            "WHERE source = 'central' AND model_name LIKE %s",
+            (f"%t{tag}-%",),
+        )
+        ids = [r[0] for r in cur.fetchall()]
+        if ids:
+            cur.execute("DELETE FROM model_access WHERE model_id = ANY(%s)", (ids,))
+            cur.execute("DELETE FROM catalog.model_catalog WHERE id = ANY(%s)", (ids,))
+        cur.execute("DELETE FROM ops.model_providers WHERE name LIKE %s",
+                    (f"%{tag}%",))
+        conn.commit()
+    for name in [n for n in list(litellm_fake.models) if f"t{tag}-" in n]:
+        litellm_fake.models.pop(name, None)
 
 
-def _enable(client, provider_id, tenant="tenant-a"):
-    return client.post(
-        f"/api/admin/model-providers/{provider_id}/tenants",
-        json={"tenant": tenant},
-        headers=PROVIDER,
-    )
+def _create(client, upstream, *, name, prices=None, preset=None,
+            api_key=UPSTREAM_SECRET, base_url=None):
+    body = {"name": name, "base_url": base_url or upstream.base_url,
+            "api_key": api_key}
+    if prices is not None:
+        body["input_price_cents_per_m"] = prices[0]
+        body["output_price_cents_per_m"] = prices[1]
+    if preset is not None:
+        body["preset"] = preset
+    return client.post(BASE, json=body, headers=PROVIDER)
 
 
-def _disable(client, provider_id, tenant_id=TENANT_A):
-    return client.delete(
-        f"/api/admin/model-providers/{provider_id}/tenants/{tenant_id}",
-        headers=PROVIDER,
-    )
+def _detail(client, pid):
+    resp = client.get(f"{BASE}/{pid}", headers=PROVIDER)
+    assert resp.status_code == 200, resp.text
+    return resp.json()
 
 
-def _refresh_provider(client, provider_id):
-    return client.post(
-        f"/api/admin/model-providers/{provider_id}/refresh",
-        headers=PROVIDER,
-    )
+def _sync(client, pid):
+    return client.post(f"{BASE}/{pid}/sync", headers=PROVIDER)
 
 
 def _models(client, tokens):
@@ -100,316 +123,389 @@ def _models(client, tokens):
     return {m["model_name"]: m for m in resp.json()["models"]}
 
 
-def _verify(client, tokens, model_name):
-    return client.post("/api/models/verify", json={"model_name": model_name},
-                       headers=bearer_headers(tokens))
-
-
-def _approve(client, tokens, model_name, level="org", mode="provider",
-             department_id=None, user_id=None):
+def _approve(client, tokens, model_name, level="org", department_id=None,
+             user_id=None):
     return client.put(
         "/api/models/access",
-        json={"model_name": model_name, "level": level, "mode": mode,
+        json={"model_name": model_name, "level": level, "mode": "central",
               "department_id": department_id, "user_id": user_id},
         headers=bearer_headers(tokens),
     )
 
 
-def _revoke_org(client, tokens, model_name):
-    return client.post("/api/models/access/revoke",
-                       json={"model_name": model_name, "level": "org"},
+def _verify(client, tokens, model_name):
+    return client.post("/api/models/verify", json={"model_name": model_name},
                        headers=bearer_headers(tokens))
 
 
-def _tenant_audit(action, target_id=None):
-    with psycopg.connect(APP_DSN) as conn:
-        with conn.cursor() as cur:
-            cur.execute("SELECT set_config('app.tenant_id', %s, false)",
-                        (TENANT_A,))
-            cur.execute(
-                "SELECT payload FROM audit_log WHERE action = %s "
-                "AND (%s::text IS NULL OR target_id = %s) ORDER BY ts",
-                (action, target_id, target_id),
-            )
-            return [row[0] for row in cur.fetchall()]
-
-
 def _provider_audit(action):
-    with psycopg.connect(ADMIN_DSN.format(db=TEST_DB)) as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                "SELECT payload FROM ops.provider_audit WHERE action = %s "
-                "ORDER BY ts", (action,),
-            )
-            return [row[0] for row in cur.fetchall()]
-
-
-# ---------------------------------------------------------------------------
-# AC-036-01 — alta + higiene de la key (envelope, jamás en respuestas)
-# ---------------------------------------------------------------------------
-
-def test_ac036_01_create_validation_and_key_hygiene(client, upstream):
-    # Auth matrix: no token / bad token → 401
-    for headers in (None, BAD):
-        resp = client.post(
-            "/api/admin/model-providers",
-            json={"name": "x", "base_url": upstream.base_url,
-                  "api_key": "k"},
-            headers=headers,
+    with _admin() as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT payload FROM ops.provider_audit WHERE action = %s ORDER BY ts",
+            (action,),
         )
-        assert resp.status_code == 401, resp.text
+        return [row[0] for row in cur.fetchall()]
 
-    resp = _create_provider(client, upstream, name="hygiene-prov")
+
+def _row(model_name):
+    with _admin() as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT status, provider_id, upstream_model_id, gateway_model_id, "
+            "input_price_cents_per_m, output_price_cents_per_m "
+            "FROM catalog.model_catalog WHERE source = 'central' "
+            "AND model_name = %s", (model_name,),
+        )
+        row = cur.fetchone()
+    assert row is not None, f"no central row {model_name}"
+    keys = ("status", "provider_id", "upstream_model_id", "gateway_model_id",
+            "input", "output")
+    return dict(zip(keys, row))
+
+
+# ---------------------------------------------------------------------------
+# AC-048-01 — create = sync; platform-wide; not approved; key hygiene
+# ---------------------------------------------------------------------------
+
+def test_ac048_01_create_syncs_for_every_organization(client, idp, lab,
+                                                     litellm_fake):
+    alice = mint(client, idp, "alice")          # org admin, tenant A
+    carol = mint(client, idp, "carol")          # user, tenant A (dept A1)
+    dave = mint(client, idp, "dave", tenant=TENANT_B)
+    upstream = lab.upstream("chat", "reason")
+    chat, reason = lab.model("chat"), lab.model("reason")
+
+    resp = _create(client, upstream, name=lab.name(), prices=(100, 200),
+                   preset="openai-compatible")
     assert resp.status_code == 201, resp.text
     body = resp.json()
     pid = body["id"]
-    assert body["status"] == "active"
-    # NO key material anywhere in the response (plaintext NOR ciphertext)
+    assert body["status"] == "active" and body["preset"] == "openai-compatible"
+    assert body["sync"]["ok"] is True, body["sync"]
+    assert sorted(body["sync"]["added"]) == [chat, reason]
+    assert body["last_sync_status"] == "ok" and body["upstream_models"] == 2
+    assert upstream.seen_auth and upstream.seen_auth[-1] == f"Bearer {UPSTREAM_SECRET}"
     dumped = json.dumps(body)
-    assert UPSTREAM_SECRET not in dumped
-    assert "ciphertext" not in dumped and "nonce" not in dumped.lower()
+    assert UPSTREAM_SECRET not in dumped and "ciphertext" not in dumped
 
-    # Duplicate name → 409
-    resp = _create_provider(client, upstream, name="hygiene-prov")
-    assert resp.status_code == 409, resp.text
+    # Central rows of the provider, visible to BOTH organizations.
+    for tokens in (alice, dave):
+        models = _models(client, tokens)
+        assert models[chat]["source"] == "central"
+        assert models[chat]["status"] == "available"
+    row = _row(chat)
+    assert str(row["provider_id"]) == pid and row["upstream_model_id"] == chat
+    # D-048-03: no published price for these ids → the provider's defaults.
+    assert float(row["input"]) == 100 and float(row["output"]) == 200
 
-    # Invalid base_url / negative pricing / empty key → 422
-    assert _create_provider(
-        client, upstream, name="bad-url", base_url="ftp://nope"
-    ).status_code == 422
-    assert _create_provider(
-        client, upstream, name="bad-price", prices=(-1, 200)
-    ).status_code == 422
-    resp = client.post(
-        "/api/admin/model-providers",
-        json={"name": "no-key", "base_url": upstream.base_url,
-              "api_key": "  "},
-        headers=PROVIDER,
-    )
-    assert resp.status_code == 422, resp.text
+    # One gateway route per model, with the PROVIDER key; it carries its own
+    # price (no cost-map entry for these ids).
+    route = litellm_fake.models[chat]
+    assert route["litellm_params"]["api_key"] == UPSTREAM_SECRET
+    assert route["litellm_params"]["api_base"] == upstream.base_url
+    assert route["litellm_params"]["model"] == f"openai/{chat}"
+    assert route["litellm_params"]["input_cost_per_token"] == pytest.approx(1e-6)
+    assert route["litellm_params"]["output_cost_per_token"] == pytest.approx(2e-6)
+    assert row["gateway_model_id"] == route["model_id"]
 
-    # Listing carries NO key material either
-    resp = client.get("/api/admin/model-providers", headers=PROVIDER)
+    # Not approved anywhere until an admin decides (D-048-01).
+    assert _verify(client, carol, chat).status_code == 403
+    assert _verify(client, dave, chat).status_code == 403
+    assert _approve(client, alice, chat).status_code == 201
+    assert _approve(client, alice, chat, "dept",
+                    department_id=DEPT_A1).status_code == 201
+    assert _approve(client, alice, chat, "user", department_id=DEPT_A1,
+                    user_id=USER_CAROL).status_code == 201
+    assert _verify(client, carol, chat).status_code == 200
+    assert _verify(client, dave, chat).status_code == 403  # tenant B did not
+
+    # Provider console: listing + detail, counts, no key material.
+    resp = client.get(BASE, headers=PROVIDER)
     assert resp.status_code == 200, resp.text
-    dumped = json.dumps(resp.json())
-    assert UPSTREAM_SECRET not in dumped
-    assert "ciphertext" not in dumped
-    row = next(p for p in resp.json()["providers"]
-               if p["name"] == "hygiene-prov")
-    assert row["id"] == pid and row["enabled_tenants"] == 0
+    listing = resp.json()
+    assert listing["ai_credits"]["credits_per_usd"] == 100
+    mine = next(p for p in listing["providers"] if p["id"] == pid)
+    assert mine["available_models"] == 2 and mine["retired_models"] == 0
+    assert mine["organizations"] == 1
+    assert UPSTREAM_SECRET not in json.dumps(listing)
+    detail = _detail(client, pid)
+    by_name = {m["model_name"]: m for m in detail["models"]}
+    assert by_name[chat]["organizations"] == 1 and by_name[chat]["routed"]
+    assert by_name[reason]["organizations"] == 0
+    assert by_name[chat]["input_price_cents_per_m"] == 100
 
-    # The key lives ONLY as an envelope ciphertext in ops.model_providers
-    with psycopg.connect(ADMIN_DSN.format(db=TEST_DB)) as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                "SELECT ciphertext_secret, ciphertext_dek, nonce, key_id "
-                "FROM ops.model_providers WHERE id = %s", (pid,),
-            )
-            sec, dek, nonce, key_id = cur.fetchone()
-    assert sec and dek and nonce and key_id
-    assert UPSTREAM_SECRET.encode() not in sec  # encrypted, not plaintext
+    # The org never learns the provider's endpoint (access overview).
+    resp = client.get("/api/models/access", headers=bearer_headers(alice))
+    overview = {m["model_name"]: m for m in resp.json()["models"]}
+    assert overview[chat]["provider_base_url"] is None
+    assert overview[chat]["provider_id"] is None
 
-    # Operator audit exists and never carries the key
-    rows = _provider_audit("provider.created")
-    assert any(p.get("provider_id") == pid for p in rows)
-    assert UPSTREAM_SECRET not in json.dumps(rows)
+    # Audit: created + refreshed (trigger=create), never the key.
+    created = [p for p in _provider_audit("provider.created")
+               if p.get("provider_id") == pid]
+    refreshed = [p for p in _provider_audit("provider.refreshed")
+                 if p.get("provider_id") == pid]
+    assert created and refreshed and refreshed[0]["trigger"] == "create"
+    assert UPSTREAM_SECRET not in json.dumps(created + refreshed)
+
+
+def test_ac048_01_validation_and_unsaved_test(client, lab):
+    upstream = lab.upstream("chat")
+    # Auth: no token / bad token → 401
+    for headers in (None, BAD):
+        resp = client.post(BASE, json={"name": "x", "base_url": upstream.base_url,
+                                       "api_key": "k"}, headers=headers)
+        assert resp.status_code == 401, resp.text
+    name = lab.name()
+    assert _create(client, upstream, name=name).status_code == 201
+    assert _create(client, upstream, name=name).status_code == 409
+    assert _create(client, upstream, name="Not A Slug").status_code == 422
+    assert _create(client, upstream, name=lab.name("u"),
+                   base_url="ftp://nope").status_code == 422
+    assert _create(client, upstream, name=lab.name("p"),
+                   prices=(-1, 200)).status_code == 422
+    resp = client.post(BASE, json={"name": lab.name("h"),
+                                   "base_url": upstream.base_url,
+                                   "input_price_cents_per_m": 10,
+                                   "api_key": UPSTREAM_SECRET},
+                       headers=PROVIDER)
+    assert resp.status_code == 422, resp.text  # both prices or neither
+    assert _create(client, upstream, name=lab.name("k"),
+                   api_key="  ").status_code == 422
+    assert _create(client, upstream, name=lab.name("x"),
+                   preset="nope").status_code == 422
+
+    # Test BEFORE saving: real fetch, never echoes the key.
+    resp = client.post(f"{BASE}/test", json={"base_url": upstream.base_url,
+                                             "api_key": UPSTREAM_SECRET},
+                       headers=PROVIDER)
+    assert resp.status_code == 200, resp.text
+    probe = resp.json()
+    assert probe["ok"] is True and probe["models"] == [lab.model("chat")]
+    assert UPSTREAM_SECRET not in json.dumps(probe)
+    resp = client.post(f"{BASE}/test", json={"base_url": upstream.base_url,
+                                             "api_key": "sk-wrong-FAKE-TESTONLY"},
+                       headers=PROVIDER)
+    probe = resp.json()
+    assert probe["ok"] is False and "rejected" in probe["error"]
+    assert "sk-wrong-FAKE-TESTONLY" not in json.dumps(probe)
 
 
 # ---------------------------------------------------------------------------
-# AC-036-02/03 — habilitar por tenant: fetch real, incluido por defecto
+# AC-048-02 — drift, schedule, failed fetch
 # ---------------------------------------------------------------------------
 
-def test_ac036_02_03_enable_discovery_and_default_approval(
-    client, idp, upstream, litellm_fake
-):
-    alice = mint(client, idp, "alice")
-    carol = mint(client, idp, "carol")
+def test_ac048_02_drift_schedule_and_failures(client, lab, litellm_fake):
+    from app.config import get_settings
+    from app.db import build_engine
+    from app.models import providers
 
-    pid = _create_provider(client, upstream, name="default-prov").json()["id"]
+    upstream = lab.upstream("a", "b")
+    a, b, c = lab.model("a"), lab.model("b"), lab.model("c")
+    pid = _create(client, upstream, name=lab.name()).json()["id"]
+    route_b = litellm_fake.models[b]["model_id"]
 
-    # Refresh with NO enabled tenants: real fetch, nothing materialized
-    resp = _refresh_provider(client, pid)
+    # Vanished → stale, route removed.
+    upstream.models = [a]
+    resp = _sync(client, pid)
     assert resp.status_code == 200, resp.text
     summary = resp.json()
-    assert summary["upstream_models"] == 2, summary
-    assert summary["tenants"] == []
-    assert upstream.seen_auth, "refresh never called the upstream"
-    assert upstream.seen_auth[-1] == f"Bearer {UPSTREAM_SECRET}"
+    assert summary["ok"] is True and summary["retired"] == [b], summary
+    assert _row(b)["status"] == "stale" and _row(b)["gateway_model_id"] is None
+    assert b not in litellm_fake.models
+    assert route_b in litellm_fake.model_delete_calls
 
-    # Enable for tenant A → immediate discovery + org approvals
-    resp = _enable(client, pid, "tenant-a")
-    assert resp.status_code == 201, resp.text
-    body = resp.json()
-    assert body["tenant"]["slug"] == "tenant-a"
-    assert body["discovered"] == 2 and body["approved"] == 2, body
+    # Returning → restored with a new route; new id upstream → added.
+    upstream.models = [a, b, c]
+    summary = _sync(client, pid).json()
+    assert summary["restored"] == [b] and summary["added"] == [c], summary
+    assert _row(b)["status"] == "available" and b in litellm_fake.models
+    assert _row(c)["status"] == "available" and c in litellm_fake.models
 
-    chat = f"prov:{pid}:prov-chat-8k"
-    reason = f"prov:{pid}:prov-reason-32k"
+    # Failed fetch (the upstream stops accepting our key): recorded on the
+    # provider, nothing retired, the key never in the error.
+    upstream.secret = "rotated-upstream-side"
+    summary = _sync(client, pid).json()
+    assert summary["ok"] is False and summary["error"], summary
+    assert UPSTREAM_SECRET not in json.dumps(summary)
+    assert {_row(m)["status"] for m in (a, b, c)} == {"available"}
+    detail = _detail(client, pid)
+    assert detail["last_sync_status"] == "error" and detail["last_sync_error"]
 
-    # Tenant A sees them as platform-included provider models
-    models = _models(client, alice)
-    assert models[chat]["source"] == "provider"
-    assert models[chat]["provider"] == "default-prov"
-    assert models[chat]["status"] == "available"
-    assert float(models[chat]["input_price_credits_per_m"]) == 100.0
-    # Central models remain untouched
-    assert models["glm-5.2"]["source"] == "central"
+    # Schedule: a provider synced now is not due; one synced 2 h ago is.
+    upstream.secret = UPSTREAM_SECRET
+    engine = build_engine(get_settings())
+    try:
+        assert pid not in {r["provider_id"] for r in
+                           providers.sync_due_providers(engine, hours=1)}
+        with _admin() as conn:
+            conn.execute(
+                "UPDATE ops.model_providers SET last_synced_at = now() - "
+                "interval '2 hours' WHERE id = %s", (pid,))
+            conn.commit()
+        upstream.models = [a, c]
+        results = {r["provider_id"]: r for r in
+                   providers.sync_due_providers(engine, hours=1)}
+    finally:
+        engine.dispose()
+    assert results[pid]["ok"] is True and results[pid]["trigger"] == "schedule"
+    assert results[pid]["retired"] == [b]
+    assert _detail(client, pid)["last_sync_status"] == "ok"
 
-    # Access overview marks them by provider (Admin Console contract) with
-    # the org approval stamped by the enablement (mode='provider').
-    resp = client.get("/api/models/access", headers=bearer_headers(alice))
+
+# ---------------------------------------------------------------------------
+# AC-048-03 — key rotation
+# ---------------------------------------------------------------------------
+
+def test_ac048_03_key_rotation_rebuilds_routes(client, lab, litellm_fake):
+    first = lab.upstream("chat")
+    chat = lab.model("chat")
+    pid = _create(client, first, name=lab.name()).json()["id"]
+    old_route = litellm_fake.models[chat]["model_id"]
+
+    # A key that does not work is refused and nothing is saved.
+    resp = client.patch(f"{BASE}/{pid}", json={"api_key": "sk-bad-FAKE-TESTONLY"},
+                        headers=PROVIDER)
+    assert resp.status_code == 422, resp.text
+    assert "sk-bad-FAKE-TESTONLY" not in resp.text
+    probe = client.post(f"{BASE}/{pid}/test-connection", headers=PROVIDER).json()
+    assert probe["ok"] is True  # the stored key is still the good one
+
+    # New endpoint + new key (the provider moved): routes rebuilt.
+    new_secret = "sk-rotated-FAKE-TESTONLY"
+    second = lab.upstream("chat", secret=new_secret)
+    resp = client.patch(f"{BASE}/{pid}", json={"base_url": second.base_url,
+                                               "api_key": new_secret,
+                                               "display_name": "Acme Cloud"},
+                        headers=PROVIDER)
     assert resp.status_code == 200, resp.text
-    rows = {m["model_name"]: m for m in resp.json()["models"]}
-    assert rows[chat]["provider_source_name"] == "default-prov"
-    assert rows[chat]["provider_id"] == pid
-    def _org_provider(a):
-        return (a["level"] == "org" and a["mode"] == "provider"
-                and a["department_id"] is None and a["user_id"] is None)
+    body = resp.json()
+    assert body["sync"]["ok"] is True and body["sync"]["routes_created"] == 1
+    assert body["label"] == "Acme Cloud" and body["base_url"] == second.base_url
+    route = litellm_fake.models[chat]
+    assert route["model_id"] != old_route
+    assert route["litellm_params"]["api_key"] == new_secret
+    assert route["litellm_params"]["api_base"] == second.base_url
+    assert _row(chat)["gateway_model_id"] == route["model_id"]
+    assert new_secret not in json.dumps(body)
+    updated = [p for p in _provider_audit("provider.updated")
+               if p.get("provider_id") == pid]
+    assert updated and set(updated[-1]["fields"]) == {
+        "display_name", "base_url", "api_key"}
+    assert new_secret not in json.dumps(updated)
 
-    assert any(_org_provider(a) for a in rows[chat]["approvals"])
-    assert any(_org_provider(a) for a in rows[reason]["approvals"])
+    # Default prices: set, then cleared (null) — routes follow.
+    resp = client.patch(f"{BASE}/{pid}", json={"input_price_cents_per_m": 50,
+                                               "output_price_cents_per_m": 70},
+                        headers=PROVIDER)
+    assert resp.status_code == 200, resp.text
+    assert float(_row(chat)["input"]) == 50
+    assert litellm_fake.models[chat]["litellm_params"]["input_cost_per_token"] \
+        == pytest.approx(5e-7)
+    assert client.patch(f"{BASE}/{pid}", json={}, headers=PROVIDER).status_code == 422
 
-    # Effective set + verify for a plain user of the org. The seed narrows
-    # dept IT (A1) to glm-5.2 only — the subset rule (existing governance,
-    # unchanged) requires the dept to approve the new model too, exactly
-    # like the byok cascade in spec 032.
+
+# ---------------------------------------------------------------------------
+# D-048-02 — same id from two providers
+# ---------------------------------------------------------------------------
+
+def test_d048_02_name_collision_is_namespaced(client, lab, litellm_fake):
+    one = lab.upstream("shared")
+    two = lab.upstream("shared")
+    shared = lab.model("shared")
+    first = _create(client, one, name=lab.name("one")).json()
+    second = _create(client, two, name=lab.name("two")).json()
+    assert first["sync"]["added"] == [shared]
+    namespaced = f"{lab.name('two')}/{shared}"
+    assert second["sync"]["added"] == [namespaced]
+    assert str(_row(shared)["provider_id"]) == first["id"]
+    row = _row(namespaced)
+    assert str(row["provider_id"]) == second["id"]
+    assert row["upstream_model_id"] == shared
+    route = litellm_fake.models[namespaced]
+    assert route["litellm_params"]["model"] == f"openai/{shared}"
+    assert route["litellm_params"]["api_base"] == two.base_url
+
+
+# ---------------------------------------------------------------------------
+# D-048-07 — suspend / reactivate / delete / legacy endpoints / permission
+# ---------------------------------------------------------------------------
+
+def test_d048_07_suspend_reactivate_delete_and_adopt(client, idp, lab,
+                                                    litellm_fake):
+    alice = mint(client, idp, "alice")
+    upstream = lab.upstream("chat")
+    chat = lab.model("chat")
+    name = lab.name()
+    pid = _create(client, upstream, name=name).json()["id"]
+    # Alice sits in dept A1, which the seed narrows: approve org + dept.
+    assert _approve(client, alice, chat).status_code == 201
     assert _approve(client, alice, chat, "dept",
                     department_id=DEPT_A1).status_code == 201
-    assert _approve(client, alice, chat, "user",
-                    department_id=DEPT_A1, user_id=USER_CAROL).status_code == 201
-    resp = client.get("/api/models/allowed-for-me",
-                      headers=bearer_headers(carol))
+
+    resp = client.post(f"{BASE}/{pid}/status", json={"status": "disabled"},
+                       headers=PROVIDER)
     assert resp.status_code == 200, resp.text
-    assert chat in resp.json()["models"]
-    assert _verify(client, carol, chat).status_code == 200
+    assert resp.json()["retired"] == [chat]
+    assert _row(chat)["status"] == "stale" and chat not in litellm_fake.models
+    assert _verify(client, alice, chat).status_code == 403
+    assert _sync(client, pid).status_code == 422  # suspended: nothing to sync
 
-    # Shared gateway registration (one route, key of the PROVIDER)
-    assert chat in litellm_fake.models
-    registered = litellm_fake.models[chat]
-    assert registered["litellm_params"]["api_key"] == UPSTREAM_SECRET
-    assert registered["litellm_params"]["api_base"] == upstream.base_url
-
-    # Double enable → 409; unknown tenant → 404
-    assert _enable(client, pid, "tenant-a").status_code == 409
-    assert _enable(client, pid, "no-such-tenant").status_code == 404
-
-    # Tenant audit: enabled + refreshed, never the key
-    enabled = _tenant_audit("model.provider_enabled", pid)
-    assert enabled and UPSTREAM_SECRET not in json.dumps(enabled)
-
-
-def test_ac036_03_disable_gates_and_revoke_never_reapproved(
-    client, idp, upstream, litellm_fake
-):
-    alice = mint(client, idp, "alice")
-    carol = mint(client, idp, "carol")
-    pid = _create_provider(client, upstream, name="gate-prov").json()["id"]
-    assert _enable(client, pid).status_code == 201
-
-    chat = f"prov:{pid}:prov-chat-8k"
-    reason = f"prov:{pid}:prov-reason-32k"
-    # Dept cascade (the seed narrows dept IT to glm-5.2 — subset rule)
-    for name in (chat, reason):
-        assert _approve(client, alice, name, "dept",
-                        department_id=DEPT_A1).status_code == 201
-        assert _approve(client, alice, name, "user",
-                        department_id=DEPT_A1,
-                        user_id=USER_CAROL).status_code == 201
-    assert _verify(client, carol, chat).status_code == 200
-
-    # The admin revokes ONE model at org — a revoke must not relax (D-GOV-11)
-    assert _revoke_org(client, alice, chat).status_code == 200
-    assert _verify(client, carol, chat).status_code == 403
-
-    # Disable the provider for the tenant → every row stale, fail-closed
-    litellm_fake.model_delete_calls.clear()
-    resp = _disable(client, pid)
+    resp = client.post(f"{BASE}/{pid}/status", json={"status": "active"},
+                       headers=PROVIDER)
     assert resp.status_code == 200, resp.text
-    assert resp.json()["stale"] == 2, resp.text
-    models = _models(client, alice)
-    assert models[chat]["status"] == "stale"
-    assert models[reason]["status"] == "stale"
-    # Still-approved model is gated too (composite gate, deny-overrides)
-    assert _verify(client, carol, reason).status_code == 403
-    denied = _tenant_audit("model.access_denied", reason)
-    assert denied
-    # Shared gateway routes freed (this was the only consumer)
-    assert litellm_fake.model_delete_calls, "gateway delete never happened"
+    assert resp.json()["sync"]["restored"] == [chat]
+    assert _row(chat)["status"] == "available" and chat in litellm_fake.models
+    assert _verify(client, alice, chat).status_code == 200
+
+    # Delete: typed confirmation; rows and approvals kept, routes removed.
+    assert client.delete(f"{BASE}/{pid}?confirm=nope",
+                         headers=PROVIDER).status_code == 422
+    resp = client.delete(f"{BASE}/{pid}?confirm={name}", headers=PROVIDER)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["deleted"] is True
+    row = _row(chat)
+    assert row["status"] == "stale" and row["provider_id"] is None
     assert chat not in litellm_fake.models
-    # Disablement audited in the tenant chain
-    assert _tenant_audit("model.provider_disabled", pid)
+    assert client.get(f"{BASE}/{pid}", headers=PROVIDER).status_code == 404
+    assert [p for p in _provider_audit("provider.deleted")
+            if p.get("provider_id") == pid]
 
-    # Re-enable: the REVOKED model is NOT re-approved (its denied org row
-    # persists — a revoke never relaxes, D-GOV-11); the other one keeps its
-    # approval and becomes effective again once the row is back.
-    resp = _enable(client, pid)
-    assert resp.status_code == 201, resp.text
-    body = resp.json()
-    assert body["discovered"] == 2
-    assert body["approved"] == 0, body  # both already HAD org rows
-    assert _verify(client, carol, chat).status_code == 403   # still denied
-    assert _verify(client, carol, reason).status_code == 200  # restored
+    # Registered again: the row (and its approval) is adopted under the same
+    # name — the organization's decision survives.
+    again = _create(client, upstream, name=name).json()
+    assert again["sync"]["adopted"] == [chat] or again["sync"]["restored"] == [chat]
+    assert str(_row(chat)["provider_id"]) == again["id"]
+    assert _verify(client, alice, chat).status_code == 200
 
 
-def test_ac036_03_global_suspend_reactivates(client, idp, upstream,
-                                             litellm_fake):
-    alice = mint(client, idp, "alice")
-    carol = mint(client, idp, "carol")
-    pid = _create_provider(client, upstream, name="suspend-prov").json()["id"]
-    assert _enable(client, pid).status_code == 201
-    chat = f"prov:{pid}:prov-chat-8k"
-    assert _approve(client, alice, chat, "dept",
-                    department_id=DEPT_A1).status_code == 201
-    assert _approve(client, alice, chat, "user",
-                    department_id=DEPT_A1, user_id=USER_CAROL).status_code == 201
-    assert _verify(client, carol, chat).status_code == 200
-
-    litellm_fake.model_delete_calls.clear()
-    resp = client.post(f"/api/admin/model-providers/{pid}/status",
-                       json={"status": "disabled"}, headers=PROVIDER)
-    assert resp.status_code == 200, resp.text
-    body = resp.json()
-    assert body["changed"] is True and body["stale"] == 2
-    assert _models(client, alice)[chat]["status"] == "stale"
-    assert _verify(client, carol, chat).status_code == 403
-    assert chat not in litellm_fake.models  # every shared route dropped
-
-    # Refresh while disabled → 422 (fail-closed, nothing invented)
-    assert _refresh_provider(client, pid).status_code == 422
-
-    # Reactivate + refresh → available again
-    resp = client.post(f"/api/admin/model-providers/{pid}/status",
-                       json={"status": "active"}, headers=PROVIDER)
-    assert resp.status_code == 200 and resp.json()["changed"] is True
-    resp = _refresh_provider(client, pid)
-    assert resp.status_code == 200, resp.text
-    assert _models(client, alice)[chat]["status"] == "available"
-    assert _verify(client, carol, chat).status_code == 200
+def test_d048_07_legacy_enablement_is_gone(client, lab):
+    pid = _create(client, lab.upstream("chat"), name=lab.name()).json()["id"]
+    resp = client.post(f"{BASE}/{pid}/tenants", json={"tenant": "tenant-a"},
+                       headers=PROVIDER)
+    assert resp.status_code == 410, resp.text
+    resp = client.delete(f"{BASE}/{pid}/tenants/{TENANT_A}", headers=PROVIDER)
+    assert resp.status_code == 410, resp.text
+    # Spec 036 name of "Sync now" still answers.
+    assert client.post(f"{BASE}/{pid}/refresh",
+                       headers=PROVIDER).json()["ok"] is True
 
 
-# ---------------------------------------------------------------------------
-# AC-036-04 — permiso data-driven + audit del operador
-# ---------------------------------------------------------------------------
-
-def test_ac036_04_permission_is_data_driven(client, admin_conn):
-    """Borrar la fila platform_admin→providers.manage del catálogo debe
-    negar TODAS las rutas (D-ONB-02, paridad AC-ONB-030)."""
+def test_d048_07_permission_is_data_driven(client, admin_conn):
+    """Removing platform_admin→providers.manage denies EVERY route (D-ONB-02)."""
+    pid = "00000000-0000-0000-0000-000000000001"
     routes = [
-        ("GET", "/api/admin/model-providers", None),
-        ("POST", "/api/admin/model-providers",
-         {"name": "x", "base_url": "http://x/v1", "api_key": "k"}),
-        ("GET", "/api/admin/model-providers/"
-         "00000000-0000-0000-0000-000000000001", None),
-        ("POST", "/api/admin/model-providers/"
-         "00000000-0000-0000-0000-000000000001/refresh", None),
-        ("POST", "/api/admin/model-providers/"
-         "00000000-0000-0000-0000-000000000001/tenants", {"tenant": "t"}),
-        ("DELETE", "/api/admin/model-providers/"
-         "00000000-0000-0000-0000-000000000001/tenants/"
-         "00000000-0000-0000-0000-000000000002", None),
-        ("POST", "/api/admin/model-providers/"
-         "00000000-0000-0000-0000-000000000001/status",
-         {"status": "disabled"}),
+        ("GET", BASE, None),
+        ("POST", BASE, {"name": "x", "base_url": "http://x/v1", "api_key": "k"}),
+        ("POST", f"{BASE}/test", {"base_url": "http://x/v1", "api_key": "k"}),
+        ("POST", f"{BASE}/prices/refresh", None),
+        ("GET", f"{BASE}/{pid}", None),
+        ("PATCH", f"{BASE}/{pid}", {"display_name": "x"}),
+        ("DELETE", f"{BASE}/{pid}?confirm=x", None),
+        ("POST", f"{BASE}/{pid}/sync", None),
+        ("POST", f"{BASE}/{pid}/refresh", None),
+        ("POST", f"{BASE}/{pid}/status", {"status": "disabled"}),
+        ("POST", f"{BASE}/{pid}/test-connection", None),
+        ("POST", f"{BASE}/{pid}/tenants", {"tenant": "t"}),
     ]
     with admin_conn.cursor() as cur:
         cur.execute(
@@ -419,12 +515,7 @@ def test_ac036_04_permission_is_data_driven(client, admin_conn):
         )
     try:
         for method, path, payload in routes:
-            if method == "GET":
-                resp = client.get(path, headers=PROVIDER)
-            elif method == "DELETE":
-                resp = client.delete(path, headers=PROVIDER)
-            else:
-                resp = client.post(path, json=payload, headers=PROVIDER)
+            resp = client.request(method, path, json=payload, headers=PROVIDER)
             assert resp.status_code == 403, (path, resp.text)
             assert resp.json()["error"]["reason"] == "permission_denied"
     finally:
@@ -436,145 +527,56 @@ def test_ac036_04_permission_is_data_driven(client, admin_conn):
             )
 
 
-def test_ac036_04_operator_audit_chain(client, upstream):
-    pid = _create_provider(client, upstream, name="audit-prov").json()["id"]
-    assert _refresh_provider(client, pid).status_code == 200
-    rows = _provider_audit("provider.refreshed")
-    match = [p for p in rows if p.get("provider_id") == pid]
-    assert match and match[0]["upstream_models"] == 2
-    assert UPSTREAM_SECRET not in json.dumps(rows)
-
-
 # ---------------------------------------------------------------------------
-# AC-036-05 — la pata providers del refresh global del tenant
+# D-048-06 — a pre-048 central row (MaaS) is adopted under its own name
 # ---------------------------------------------------------------------------
 
-def test_ac036_05_tenant_refresh_includes_providers(client, idp, upstream):
+def test_d048_06_adopts_central_row_and_keeps_published_price(
+    client, idp, lab, litellm_fake
+):
     alice = mint(client, idp, "alice")
-    pid = _create_provider(client, upstream, name="leg-prov").json()["id"]
-    assert _enable(client, pid).status_code == 201
-    chat = f"prov:{pid}:prov-chat-8k"
-    reason = f"prov:{pid}:prov-reason-32k"
-
-    # The upstream drops a model → the GLOBAL tenant refresh stales it
-    upstream.models = ["prov-chat-8k"]
-    resp = client.post("/api/models/catalog/refresh", json={},
-                       headers=bearer_headers(alice))
-    assert resp.status_code == 200, resp.text
-    summary = resp.json()
-    leg = summary["providers"]["leg-prov"]
-    assert leg["discovered"] == 1 and leg["stale"] == 1, leg
-    models = _models(client, alice)
-    assert models[reason]["status"] == "stale"
-    assert models[chat]["status"] == "available"
-
-
-# ---------------------------------------------------------------------------
-# AC-036-07 — RLS: los modelos-provider son filas del tenant habilitado
-# ---------------------------------------------------------------------------
-
-def test_ac036_07_rls_isolation(client, idp, upstream):
-    alice = mint(client, idp, "alice")
-    dave = mint(client, idp, "dave", tenant=TENANT_B)
-    pid = _create_provider(client, upstream, name="rls-prov").json()["id"]
-    assert _enable(client, pid, "tenant-a").status_code == 201
-    chat = f"prov:{pid}:prov-chat-8k"
-
-    # Tenant B (not enabled) sees NOTHING — API…
-    assert chat not in _models(client, dave)
-    # …and SQL under RLS as trust_app
-    with psycopg.connect(APP_DSN) as conn:
-        with conn.cursor() as cur:
-            cur.execute("SELECT set_config('app.tenant_id', %s, false)",
-                        (TENANT_B,))
+    legacy = "glm-5.1"  # seeded central row, no provider (migration 0009)
+    with _admin() as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT provider_id, upstream_model_id, provider, status, "
+            "gateway_model_id, input_price_cents_per_m, output_price_cents_per_m, "
+            "cache_read_price_cents_per_m, context_tokens, last_seen_at "
+            "FROM catalog.model_catalog WHERE source = 'central' "
+            "AND model_name = %s", (legacy,),
+        )
+        saved = cur.fetchone()
+    assert saved is not None and saved[0] is None
+    upstream = lab.upstream("new")
+    upstream.models.append(legacy)
+    try:
+        body = _create(client, upstream, name=lab.name()).json()
+        assert body["sync"]["ok"] is True, body["sync"]
+        assert legacy in body["sync"]["adopted"]
+        assert body["sync"]["added"] == [lab.model("new")]
+        row = _row(legacy)
+        assert str(row["provider_id"]) == body["id"]
+        assert row["upstream_model_id"] == legacy
+        # Published Huawei price ($1.078 / $3.774 per M) and a route priced by
+        # the served cost map (cache-hit pricing included): no own price.
+        assert float(row["input"]) == pytest.approx(107.8)
+        params = litellm_fake.models[legacy]["litellm_params"]
+        assert "input_cost_per_token" not in params
+        # Unpublished id, no default prices → "No price" (never invented).
+        new_row = _row(lab.model("new"))
+        assert new_row["input"] is None and new_row["output"] is None
+        # Same model name for the organization: its approvals keep working.
+        assert _models(client, alice)[legacy]["status"] == "available"
+    finally:
+        route = litellm_fake.models.pop(legacy, None)
+        with _admin() as conn, conn.cursor() as cur:
             cur.execute(
-                "SELECT count(*) FROM catalog.model_catalog "
-                "WHERE source = 'provider' AND provider_id = %s", (pid,),
+                "UPDATE catalog.model_catalog SET provider_id = %s, "
+                "upstream_model_id = %s, provider = %s, status = %s, "
+                "gateway_model_id = %s, input_price_cents_per_m = %s, "
+                "output_price_cents_per_m = %s, cache_read_price_cents_per_m = %s, "
+                "context_tokens = %s, last_seen_at = %s "
+                "WHERE source = 'central' AND model_name = %s",
+                (*saved, legacy),
             )
-            assert cur.fetchone()[0] == 0
-            cur.execute("SELECT set_config('app.tenant_id', %s, false)",
-                        (TENANT_A,))
-            cur.execute(
-                "SELECT count(*) FROM catalog.model_catalog "
-                "WHERE source = 'provider' AND provider_id = %s", (pid,),
-            )
-            assert cur.fetchone()[0] == 2
-
-    # Enabling tenant B materializes ITS OWN rows (same shared model_name)
-    resp = _enable(client, pid, "tenant-b")
-    assert resp.status_code == 201, resp.text
-    assert resp.json()["approved"] == 2
-    assert _models(client, dave)[chat]["source"] == "provider"
-    assert _models(client, alice)[chat]["status"] == "available"
-
-
-# ---------------------------------------------------------------------------
-# Espejo D-GOV-06 — spend_ledger.mode acepta 'provider' (regresión del run
-# de evidencia AC-036-08: sin el espejo del CHECK, el ingest del
-# spend-worker moría con CheckViolation y congelaba el cursor global).
-# ---------------------------------------------------------------------------
-
-def test_ac036_spend_ledger_accepts_provider_mode(client, idp, upstream):
-    alice = mint(client, idp, "alice")
-    pid = _create_provider(client, upstream, name="spend-prov").json()["id"]
-    assert _enable(client, pid).status_code == 201
-    chat = f"prov:{pid}:prov-chat-8k"
-
-    with psycopg.connect(APP_DSN) as conn:
-        with conn.cursor() as cur:
-            cur.execute("SELECT set_config('app.tenant_id', %s, false)",
-                        (TENANT_A,))
-            # La aprobación org lleva mode='provider' (D-036-03)…
-            cur.execute(
-                "SELECT ma.mode FROM public.model_access ma "
-                "JOIN catalog.model_catalog mc ON mc.id = ma.model_id "
-                "WHERE mc.model_name = %s AND ma.status = 'approved'",
-                (chat,),
-            )
-            assert cur.fetchone()[0] == "provider"
-            user_id = USER_CAROL  # UUID del seed del conftest (dept A1)
-            # …y el ledger ACEPTA esa mode (CHECK con 'provider', D-GOV-06).
-            cur.execute(
-                "INSERT INTO public.spend_ledger (tenant_id, request_id, user_id, "
-                "model_name, mode, cost_base_cents, cost_billed_cents, "
-                "tokens_in, tokens_out, occurred_at) VALUES "
-                "(%s, %s, %s, %s, 'provider', 1, 1, 10, 10, now())",
-                (TENANT_A, f"spend-prov-{pid[:8]}", user_id, chat),
-            )
-            cur.execute(
-                "SELECT mode FROM public.spend_ledger "
-                "WHERE request_id = %s", (f"spend-prov-{pid[:8]}",),
-            )
-            assert cur.fetchone()[0] == "provider"
-        # Only the CHECK is under test: the row must NOT stay in the shared
-        # ledger. Committed, it counted as a real request of Carol today and
-        # broke the exact counts of test_spend_cutoff / test_usage_analytics
-        # whenever the whole suite ran (they pass in isolation).
-        conn.rollback()
-
-
-# ---------------------------------------------------------------------------
-# Regresión RLS del run UI AC-036-06: los conteos del listado/detalle del
-# provider son lecturas cross-tenant de catalog.model_catalog (BYPASSRLS
-# migrator) — con el engine del app (sin contexto de tenant) RLS devolvía
-# SIEMPRE 0 modelos y el detalle llegaba vacío.
-# ---------------------------------------------------------------------------
-
-def test_ac036_provider_listing_counts_cross_tenant(client, idp, upstream):
-    pid = _create_provider(client, upstream, name="count-prov").json()["id"]
-    resp = client.get("/api/admin/model-providers", headers=PROVIDER)
-    assert resp.status_code == 200
-    by_id = {p["id"]: p for p in resp.json()["providers"]}
-    assert by_id[pid]["available_models"] == 0  # nothing enabled yet
-
-    assert _enable(client, pid).status_code == 201
-    resp = client.get("/api/admin/model-providers", headers=PROVIDER)
-    by_id = {p["id"]: p for p in resp.json()["providers"]}
-    assert by_id[pid]["available_models"] == 2, by_id[pid]
-    assert by_id[pid]["enabled_tenants"] == 1
-
-    resp = client.get(f"/api/admin/model-providers/{pid}", headers=PROVIDER)
-    assert resp.status_code == 200
-    detail = resp.json()
-    assert len(detail["models"]) == 2, detail["models"]
-    assert {m["status"] for m in detail["models"]} == {"available"}
+            conn.commit()
+        assert route is None or route["model_id"]

@@ -23,6 +23,24 @@ from conftest import (
 QWEN = "glm-5.2"
 DEEPSEEK = "deepseek-v4-flash"
 PREFIX = "usg-"
+PROVIDER = {"Authorization": "Bearer test-provider-token"}
+# Spec 048 (D-048-09): the same predicate the API applies — a refused attempt
+# (no model, no tokens, no cost) is not a request.
+NOT_REJECTED = (
+    "NOT (COALESCE(model_name, '') = '' AND COALESCE(tokens_in, 0) = 0 "
+    "AND COALESCE(tokens_out, 0) = 0 AND COALESCE(cost_base_cents, 0) = 0)"
+)
+TOKEN_KEYS = {"tokens_in", "tokens_out", "total_tokens", "prompt_tokens",
+              "completion_tokens"}
+
+
+def _keys(value) -> set:
+    """Every dict key anywhere in a JSON value."""
+    if isinstance(value, dict):
+        return set(value) | {k for v in value.values() for k in _keys(v)}
+    if isinstance(value, list):
+        return {k for v in value for k in _keys(v)}
+    return set()
 
 
 def _raw(request_id, when, *, user_id, model, cost, tin=10, tout=10):
@@ -87,7 +105,7 @@ def _ledger_sum(admin_conn, where, params):
             "COALESCE(SUM(tokens_out), 0), "
             "COALESCE(SUM(cost_base_cents), 0), "
             "COALESCE(SUM(cost_billed_cents), 0) "
-            f"FROM spend_ledger WHERE {where}", params,
+            f"FROM spend_ledger WHERE {where} AND {NOT_REJECTED}", params,
         )
         return cur.fetchone()
 
@@ -126,7 +144,9 @@ def test_usage_aggregate_reconciles_with_ledger(
     # Carol: glm-5.2 con approval user-level BYOK → mode byok; margen A=0.
     assert carol["requests"] == 2
     assert carol["cost_billed_credits"] == 140
-    assert carol["tokens_in"] == 20 and carol["tokens_out"] == 20
+    # Spec 048 (D-048-08): the organization reads requests and AI Credits —
+    # token counters are the provider's.
+    assert not (_keys(data) & TOKEN_KEYS), _keys(data) & TOKEN_KEYS
     assert carol["byok_requests"] == 2 and carol["central_requests"] == 0
     assert carol["department_id"] == DEPT_A1
     assert carol["models"] == [
@@ -143,9 +163,35 @@ def test_usage_aggregate_reconciles_with_ledger(
         (TENANT_A,),
     )
     assert data["totals"] == {
-        "requests": row[0], "tokens_in": row[1], "tokens_out": row[2],
+        "requests": row[0],
         "cost_billed_credits": row[4],  # spec 047: no provider base cost
     }
+
+    # Spec 048 (D-048-08): the PROVIDER reads tokens, USD and AI Credits per
+    # model for the same window — reconciled with the ledger too.
+    assert client.get("/api/admin/tenants/tenant-a/usage?period=today",
+                      headers=bearer_headers(alice)).status_code in (401, 403)
+    resp = client.get("/api/admin/tenants/tenant-a/usage?period=today",
+                      headers=PROVIDER)
+    assert resp.status_code == 200, resp.text
+    usage = resp.json()
+    assert usage["totals"]["requests"] == row[0]
+    assert usage["totals"]["tokens_in"] == row[1]
+    assert usage["totals"]["tokens_out"] == row[2]
+    assert usage["totals"]["cost_billed_cents"] == pytest.approx(float(row[4]))
+    # Test rate: 100 AI Credits per USD → 1 credit per cent.
+    assert usage["totals"]["cost_billed_credits"] == pytest.approx(float(row[4]))
+    assert usage["ai_credits"]["credits_per_usd"] == 100
+    qwen = _ledger_sum(
+        admin_conn,
+        "tenant_id = %s AND occurred_at::date = CURRENT_DATE AND model_name = %s",
+        (TENANT_A, QWEN),
+    )
+    qwen_rows = [m for m in usage["models"] if m["model_name"] == QWEN]
+    assert sum(m["requests"] for m in qwen_rows) == qwen[0]
+    assert sum(m["tokens_in"] for m in qwen_rows) == qwen[1]
+    assert client.get("/api/admin/tenants/no-such-tenant/usage",
+                      headers=PROVIDER).status_code == 404
 
     # Ventana 30d: entra la entrada de hace 31 días SOLO en custom/∞;
     # 30d cubre hoy-29..hoy → la de 31 días NO aparece.
@@ -300,8 +346,7 @@ def test_usage_requests_pagination(client, idp, admin_conn, ledger_sandbox):
     first = page1["requests"][0]
     assert set(first) == {
         "request_id", "occurred_at", "user_id", "email", "display_name",
-        "department_id", "model_name", "mode", "tokens_in", "tokens_out",
-        "cost_billed_credits",
+        "department_id", "model_name", "mode", "cost_billed_credits",
     }
     assert first["user_id"] == USER_CAROL
     assert first["model_name"] == QWEN
@@ -360,8 +405,9 @@ def test_usage_export_csv_and_audit(client, idp, admin_conn, ledger_sandbox):
     assert "attachment" in resp.headers["content-disposition"]
     lines = resp.text.strip().splitlines()
     # Spec 047 (D-047-05): AI Credits of the billed amount, no USD column.
+    # Spec 048 (D-048-08): no token columns either.
     assert lines[0] == ("user_id,email,display_name,department,requests,"
-                        "tokens_in,tokens_out,credits,models")
+                        "credits,models")
     carol_line = next(l for l in lines if USER_CAROL in l)
     assert ",100.00," in carol_line  # 100 credits (test rate 100/USD), 2 decimals
     assert f"{QWEN}(byok):1" in carol_line
@@ -372,8 +418,7 @@ def test_usage_export_csv_and_audit(client, idp, admin_conn, ledger_sandbox):
     assert resp.status_code == 200, resp.text
     lines = resp.text.strip().splitlines()
     assert lines[0] == ("request_id,occurred_at,email,display_name,"
-                        "department_id,model_name,mode,tokens_in,"
-                        "tokens_out,credits")
+                        "department_id,model_name,mode,credits")
     req_line = next(l for l in lines if f"{PREFIX}e2" in l)
     # D-GOV-17 (AC-GOV-016c) + spec 047: per-request rows keep 4 decimals of
     # AI Credits — a fraction of a credit stays visible (gap B-2).
@@ -401,3 +446,61 @@ def test_usage_export_csv_and_audit(client, idp, admin_conn, ledger_sandbox):
                       headers=bearer_headers(bob))
     assert resp.status_code == 200, resp.text
     assert USER_CAROL not in resp.text  # fuera de su scope
+
+
+# ---------------------------------------------------------------------------
+# Spec 048 (D-048-09) — a refused attempt is not a request
+# ---------------------------------------------------------------------------
+def test_rejected_attempts_are_not_usage(client, idp, admin_conn, ledger_sandbox):
+    alice = mint(client, idp, "alice")
+    now = datetime.now(timezone.utc)
+    _ingest([_raw(f"{PREFIX}r1", now, user_id=USER_CAROL, model=QWEN, cost=10)])
+    h = bearer_headers(alice)
+    before = client.get("/api/usage?period=today", headers=h).json()["totals"]
+    provider_before = client.get(
+        "/api/admin/tenants/tenant-a/usage?period=today", headers=PROVIDER,
+    ).json()["totals"]
+
+    # What the gateway logs for a refused call: no model, no tokens, no cost.
+    with admin_conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO spend_ledger (tenant_id, request_id, user_id, "
+            "model_name, mode, cost_base_cents, cost_billed_cents, tokens_in, "
+            "tokens_out, occurred_at) VALUES (%s, %s, %s, '', 'central', 0, 0, "
+            "0, 0, now())",
+            (TENANT_A, f"{PREFIX}r2", USER_CAROL),
+        )
+    admin_conn.commit()
+
+    after = client.get("/api/usage?period=today", headers=h).json()
+    assert after["totals"] == before
+    assert all(m["model_name"] for u in after["users"] for m in u["models"])
+    page = client.get(
+        f"/api/usage/requests?period=today&user_id={USER_CAROL}&limit=200",
+        headers=h,
+    ).json()
+    assert f"{PREFIX}r2" not in {r["request_id"] for r in page["requests"]}
+    provider_after = client.get(
+        "/api/admin/tenants/tenant-a/usage?period=today", headers=PROVIDER,
+    ).json()
+    assert provider_after["totals"] == provider_before
+    assert "(unknown)" not in {m["model_name"] for m in provider_after["models"]}
+
+
+def test_spend_worker_skips_refused_calls():
+    """D-048-09 at the source: the worker does not ingest a refused call."""
+    from app.governance.spend_worker import build_entries
+    from app.models.litellm import SpendLog
+
+    refused = SpendLog(
+        request_id="refused-1", key_hash=None, model="", spend_usd=0.0,
+        tokens_in=0, tokens_out=0, occurred_at="2026-12-10T12:00:00Z",
+        tenant_id=TENANT_A, user_id=USER_CAROL,
+    )
+    served = SpendLog(
+        request_id="served-1", key_hash=None, model=QWEN, spend_usd=0.001,
+        tokens_in=12, tokens_out=3, occurred_at="2026-12-10T12:00:00Z",
+        tenant_id=TENANT_A, user_id=USER_CAROL,
+    )
+    grouped = build_entries([refused, served], migrator_engine=None)
+    assert [e.request_id for e in grouped[TENANT_A]] == ["served-1"]

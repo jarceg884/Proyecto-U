@@ -1990,3 +1990,63 @@ INSERT INTO catalog.audit_actions (action, description) VALUES
   ('named_policy.reapplied',
    'Stale assignment re-materialized (best-effort per recipient).')
 ON CONFLICT (action) DO NOTHING;
+
+-- ============================================================================
+-- 26. Evolución spec 048 (Model Providers de la plataforma, migración 0051):
+--     los modelos de un proveedor registrado en la Provider Console son filas
+--     CENTRALES con provider_id (las ve toda organización; cada admin aprueba
+--     las suyas). upstream_model_id = id que pide la ruta del gateway; el
+--     proveedor guarda el estado de su última sincronización automática.
+-- ============================================================================
+ALTER TABLE catalog.model_catalog
+  DROP CONSTRAINT IF EXISTS model_catalog_source_scope_check;
+ALTER TABLE catalog.model_catalog ADD CONSTRAINT model_catalog_source_scope_check CHECK (
+  (source = 'central'   AND tenant_id IS NULL AND connection_id IS NULL) OR
+  (source = 'byok'      AND tenant_id IS NOT NULL AND connection_id IS NOT NULL) OR
+  (source = 'provider'  AND tenant_id IS NOT NULL AND provider_id IS NOT NULL
+                        AND connection_id IS NULL)
+);
+ALTER TABLE catalog.model_catalog ADD COLUMN IF NOT EXISTS upstream_model_id text;
+CREATE INDEX IF NOT EXISTS model_catalog_provider_id_idx
+  ON catalog.model_catalog (provider_id) WHERE provider_id IS NOT NULL;
+
+ALTER TABLE ops.model_providers
+  ADD COLUMN IF NOT EXISTS preset text,
+  ADD COLUMN IF NOT EXISTS last_synced_at timestamptz,
+  ADD COLUMN IF NOT EXISTS last_sync_status text,
+  ADD COLUMN IF NOT EXISTS last_sync_error text,
+  ADD COLUMN IF NOT EXISTS upstream_models integer;
+ALTER TABLE ops.model_providers ADD CONSTRAINT model_providers_last_sync_status_check
+  CHECK (last_sync_status IN ('ok', 'error'));
+-- D-048-07: la Provider Console borra proveedores (el rol de la app opera el
+-- plano provider; sus filas del catálogo sobreviven por ON DELETE SET NULL).
+GRANT DELETE ON TABLE ops.model_providers TO trust_app;
+
+INSERT INTO catalog.audit_actions (action, description) VALUES
+  ('provider.updated',
+   'Model provider edited by a provider operator (display name, URL, default prices or key rotation; never the key).'),
+  ('provider.deleted',
+   'Model provider deleted by a provider operator (its models retired and their gateway routes removed).'),
+  ('prices.refreshed',
+   'Published model prices fetched from the vendors (Huawei MaaS billing page, LiteLLM price catalog); a change re-prices the catalog.')
+ON CONFLICT (action) DO NOTHING;
+
+-- D-048-11: precios nativos. Última copia buena de los precios publicados por
+-- cada fabricante (página de facturación de Huawei MaaS, catálogo de precios de
+-- LiteLLM) y de dónde salió el precio de cada fila del catálogo.
+CREATE TABLE IF NOT EXISTS catalog.price_sources (
+  source            text PRIMARY KEY CHECK (source IN ('huawei', 'litellm')),
+  url               text NOT NULL,
+  payload           jsonb,
+  sha256            text,
+  entries           integer,
+  source_updated_on text,
+  fetched_at        timestamptz,
+  changed_at        timestamptz,
+  checked_at        timestamptz,
+  last_error        text
+);
+GRANT SELECT, INSERT, UPDATE ON TABLE catalog.price_sources TO trust_app;
+ALTER TABLE catalog.model_catalog ADD COLUMN IF NOT EXISTS price_source text;
+ALTER TABLE catalog.model_catalog ADD CONSTRAINT model_catalog_price_source_check
+  CHECK (price_source IN ('huawei', 'litellm', 'default', 'catalog'));

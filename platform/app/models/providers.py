@@ -1,39 +1,99 @@
-"""Provider-operated model providers (spec 036, repro Miller t_64e645c1).
+"""Model providers of the platform (spec 036 → spec 048).
 
-The PLATFORM PROVIDER registers model sources (any OpenAI-compatible
-endpoint + key, envelope-encrypted in ``ops.model_providers``) and decides
-per tenant which ones are enabled — "qué accesos le doy a este cliente".
-Discovered models are materialized per enabled tenant in
-``catalog.model_catalog`` as ``source='provider'`` with the shared
-namespaced name ``prov:{provider_id}:{upstream_id}`` and are approved at
-org level on enablement (same sense as the provisioning ``model_plan``);
-from there the existing level governance (org → dept → user, subset rule,
-revoke, ``allowed_models``) applies unchanged.
+The PLATFORM PROVIDER registers its model sources in the Provider Console:
+any OpenAI-compatible endpoint (Huawei Cloud MaaS, OpenAI, DeepSeek, …) and
+its API key, stored ONLY as an envelope ciphertext in ``ops.model_providers``
+(vault crypto; decrypted in memory, per use — never in a response, log or
+audit payload).
 
-This is NOT the client BYOK flow (spec 032): the key here belongs to the
-provider, the client never sees it, and the enablement is provider policy.
+Spec 048 (D-048-01): every registered provider feeds the CENTRAL catalog.
+Its models are ``catalog.model_catalog`` rows with ``source='central'``,
+``tenant_id`` NULL and ``provider_id`` = the provider: every organization
+sees them and each org admin approves the ones it wants (mode ``central``,
+with the organization's margin). The per-organization enablement of spec 036
+is gone.
+
+The models stay in sync on their own (D-048-05): a REAL ``GET
+{base_url}/models`` once per ``TRUST_CATALOG_REFRESH_HOURS`` (jobs worker),
+on create, edit and reactivation, and on "Sync now". A model the upstream
+lists becomes (or stays) ``available`` with a route in LiteLLM's database
+(``POST /model/new`` with the provider key, D-048-04); one that disappears
+goes ``stale`` and loses its route; one that comes back is restored. An
+unreachable upstream records the error and changes nothing — the catalog
+never invents nor retires on a failed fetch.
 """
+from __future__ import annotations
+
+import re
 import time
+from datetime import datetime
+from decimal import Decimal
+from typing import Any
+
 import httpx
 from sqlalchemy import text
 from sqlalchemy.engine import Connection, Engine
 
-from ..audit import service as audit
-from ..db import get_engine, get_migrator_engine, tenant_tx
-from ..errors import conflict, gone, not_found, require_uuid, service_unavailable, validation_failed
+from .. import credits
+from ..errors import (
+    conflict,
+    gone,
+    not_found,
+    require_uuid,
+    service_unavailable,
+    validation_failed,
+)
 from ..provider import audit as provider_audit
+from . import huawei_pricing, price_catalog
 from .discovery import fetch_upstream_models, models_url
 from .litellm import LiteLLMClient, get_litellm
 
-# ---------------------------------------------------------------- providers
+# The name prefixes a model when two providers publish the same id (D-048-02),
+# so it is a slug: lowercase letters, digits and dashes.
+NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$")
+PRESETS = ("huawei-maas", "openai", "deepseek", "openai-compatible")
+
+LEGACY_ENABLEMENT_GONE = (
+    "Per-organization enablement was replaced by spec 048: a provider's "
+    "models are available to every organization and each organization "
+    "approves them in Model Access."
+)
+
+_PUBLIC_COLUMNS = (
+    "id, name, display_name, preset, base_url, status, "
+    "input_price_cents_per_m, output_price_cents_per_m, last_synced_at, "
+    "last_sync_status, last_sync_error, upstream_models, created_at, "
+    "updated_at"
+)
+_KEY_COLUMNS = "ciphertext_secret, ciphertext_dek, nonce"
 
 
-def _provider_row(conn: Connection, provider_id: str) -> dict:
+# ------------------------------------------------------------------ helpers
+
+
+def _num(value: Any) -> float | None:
+    if value is None:
+        return None
+    return float(value)
+
+
+def _iso(value: datetime | None) -> str | None:
+    return value.isoformat() if value is not None else None
+
+
+def _operator_ids(operator: dict | None) -> dict:
+    return {
+        "operator_id": (operator or {}).get("operator_id"),
+        "username": (operator or {}).get("username"),
+    }
+
+
+def _provider_row(conn: Connection, provider_id: str, *,
+                  with_key: bool = False) -> dict:
+    columns = _PUBLIC_COLUMNS + (f", {_KEY_COLUMNS}" if with_key else "")
     row = conn.execute(
         text(
-            "SELECT id, name, display_name, base_url, status, "
-            "input_price_cents_per_m, output_price_cents_per_m, "
-            "created_at, updated_at FROM ops.model_providers "
+            f"SELECT {columns} FROM ops.model_providers "
             "WHERE id = CAST(:pid AS uuid)"
         ),
         {"pid": provider_id},
@@ -43,21 +103,24 @@ def _provider_row(conn: Connection, provider_id: str) -> dict:
     return dict(row)
 
 
-def _load_provider_with_key(conn: Connection, provider_id: str) -> dict:
-    """Provider row INCLUDING the envelope columns — internal use only;
-    the returned dict must never be serialized into a response."""
-    row = conn.execute(
-        text(
-            "SELECT id, name, display_name, base_url, status, "
-            "input_price_cents_per_m, output_price_cents_per_m, "
-            "ciphertext_secret, ciphertext_dek, nonce "
-            "FROM ops.model_providers WHERE id = CAST(:pid AS uuid)"
-        ),
-        {"pid": provider_id},
-    ).mappings().first()
-    if row is None:
-        raise not_found("Model provider not found.")
-    return dict(row)
+def _public(row: dict) -> dict:
+    """A provider as the Provider Console reads it — never key material."""
+    return {
+        "id": str(row["id"]),
+        "name": row["name"],
+        "display_name": row["display_name"],
+        "label": row["display_name"] or row["name"],
+        "preset": row["preset"],
+        "base_url": row["base_url"],
+        "status": row["status"],
+        "input_price_cents_per_m": _num(row["input_price_cents_per_m"]),
+        "output_price_cents_per_m": _num(row["output_price_cents_per_m"]),
+        "last_synced_at": _iso(row["last_synced_at"]),
+        "last_sync_status": row["last_sync_status"],
+        "last_sync_error": row["last_sync_error"],
+        "upstream_models": row["upstream_models"],
+        "created_at": _iso(row["created_at"]),
+    }
 
 
 def _decrypt_key(row: dict) -> str:
@@ -72,13 +135,55 @@ def _decrypt_key(row: dict) -> str:
     ).decode("utf-8")
 
 
-def _validate_base_url(base_url: str) -> str:
-    url = (base_url or "").strip().rstrip("/")
-    if not url.startswith(("http://", "https://")):
+def _encrypt_key(api_key: str) -> tuple:
+    from ..config import get_settings
+    from ..vault import crypto
+
+    settings = get_settings()
+    kek = crypto.load_kek(settings.vault_kek_b64)
+    return crypto.encrypt_secret(
+        api_key.strip().encode(), kek, settings.vault_key_id
+    )
+
+
+def _scrub(message: str, api_key: str | None) -> str:
+    """Upstream error bodies may echo the key: never store or return it."""
+    if api_key and api_key in message:
+        message = message.replace(api_key, "[redacted]")
+    return message
+
+
+def _error_text(exc: Exception) -> str:
+    return getattr(exc, "message", None) or f"{type(exc).__name__}: {exc}"
+
+
+def _validate_name(name: str | None) -> str:
+    value = (name or "").strip().lower()
+    if not NAME_RE.match(value):
         raise validation_failed(
-            "base_url must be an http(s) OpenAI-compatible endpoint."
+            "Provider name must be 1-64 lowercase letters, digits or dashes "
+            "(it prefixes model names when two providers publish the same "
+            "model)."
+        )
+    return value
+
+
+def _validate_base_url(base_url: str | None) -> str:
+    url = (base_url or "").strip().rstrip("/")
+    if not url.startswith(("http://", "https://")) or len(url) < 10:
+        raise validation_failed(
+            "Base URL must be an http(s) OpenAI-compatible endpoint."
         )
     return url
+
+
+def _validate_preset(preset: str | None) -> str | None:
+    value = (preset or "").strip() or None
+    if value is not None and value not in PRESETS:
+        raise validation_failed(
+            f"Unknown preset: {value!r} (expected one of {', '.join(PRESETS)})."
+        )
+    return value
 
 
 def _validate_prices(input_cents, output_cents) -> tuple:
@@ -87,11 +192,598 @@ def _validate_prices(input_cents, output_cents) -> tuple:
         cout = float(output_cents) if output_cents is not None else None
     except (TypeError, ValueError) as exc:
         raise validation_failed(
-            "Pricing must be numeric (input/output cents per million tokens)."
+            "Default prices must be numbers (USD cents per million tokens)."
         ) from exc
+    if (cin is None) != (cout is None):
+        raise validation_failed(
+            "Set both default prices (input and output) or neither."
+        )
     if (cin is not None and cin < 0) or (cout is not None and cout < 0):
-        raise validation_failed("Declared pricing must be >= 0.")
+        raise validation_failed("Default prices must be >= 0.")
     return cin, cout
+
+
+def route_base(base_url: str) -> str:
+    """The ``api_base`` of a gateway route: the same ``/v1`` convention as
+    ``discovery.models_url`` (a bare host gets ``/v1``)."""
+    base = (base_url or "").rstrip("/")
+    return base if base.endswith("/v1") else f"{base}/v1"
+
+
+# ----------------------------------------------------------- upstream probe
+
+
+def probe_upstream(base_url: str, api_key: str) -> dict:
+    """REAL ``GET {base_url}/models`` with a timer. Never raises on upstream
+    errors: returns ``{ok: false, error}`` so the console shows the reason.
+    The key is sent as a bearer and never appears in the result."""
+    url = models_url(base_url)
+    started = time.monotonic()
+    try:
+        resp = httpx.get(
+            url, headers={"Authorization": f"Bearer {api_key}"}, timeout=20.0
+        )
+    except httpx.HTTPError as exc:
+        return {
+            "ok": False,
+            "error": _scrub(f"Connection failed: {exc}", api_key)[:300],
+            "latency_ms": int((time.monotonic() - started) * 1000),
+        }
+    latency = int((time.monotonic() - started) * 1000)
+    if resp.status_code in (401, 403):
+        return {
+            "ok": False,
+            "error": f"The provider rejected the API key (HTTP {resp.status_code}).",
+            "latency_ms": latency,
+        }
+    if resp.status_code != 200:
+        return {
+            "ok": False,
+            "error": _scrub(
+                f"HTTP {resp.status_code}: {resp.text[:300]}", api_key
+            ),
+            "latency_ms": latency,
+        }
+    try:
+        ids = sorted({
+            str(m["id"]) for m in resp.json().get("data", []) if m.get("id")
+        })
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return {
+            "ok": False,
+            "error": "The endpoint did not return an OpenAI-compatible model list.",
+            "latency_ms": latency,
+        }
+    return {"ok": True, "models": ids, "count": len(ids), "latency_ms": latency}
+
+
+def test_new_connection(base_url: str, api_key: str) -> dict:
+    """Probe an UNSAVED endpoint + key (the console tests before saving)."""
+    if not api_key or not api_key.strip():
+        raise validation_failed("API key is required.")
+    return probe_upstream(_validate_base_url(base_url), api_key.strip())
+
+
+def test_provider_connection(engine: Engine, provider_id: str) -> dict:
+    """Probe a saved provider with its stored key (decrypted per use)."""
+    with engine.begin() as conn:
+        row = _provider_row(conn, provider_id, with_key=True)
+    return probe_upstream(row["base_url"], _decrypt_key(row))
+
+
+# ------------------------------------------------------------------ pricing
+
+
+def _resolve_price(upstream_id: str, model_name: str, provider: dict,
+                   current: dict | None) -> dict:
+    """D-048-03/11 — the price the provider's vendor PUBLISHES (Huawei MaaS
+    billing page for MaaS, LiteLLM's price catalog for OpenAI / DeepSeek /
+    OpenAI models behind a compatible endpoint; fetched automatically) → the
+    provider's default prices → the price the row already had → unknown. ``route_pricing`` = the gateway route must carry the price
+    itself (it cannot rely on the served cost map)."""
+    published = huawei_pricing.published_price(upstream_id, provider.get("preset"))
+    if published is not None:
+        return {
+            "input": published["input"],
+            "output": published["output"],
+            "cache_read": published["cache_read"],
+            "context": published["context"],
+            "source": published["source"],
+            "route_pricing": not (
+                published["cost_map_openai"] and model_name == upstream_id
+            ),
+        }
+    cin = _num(provider.get("input_price_cents_per_m"))
+    cout = _num(provider.get("output_price_cents_per_m"))
+    if cin is not None and cout is not None:
+        return {"input": cin, "output": cout, "cache_read": None,
+                "context": None, "source": "default", "route_pricing": True}
+    if current is not None and current.get("input_price_cents_per_m") is not None:
+        return {
+            "input": _num(current["input_price_cents_per_m"]),
+            "output": _num(current.get("output_price_cents_per_m")),
+            "cache_read": _num(current.get("cache_read_price_cents_per_m")),
+            "context": None,
+            "source": "catalog",
+            "route_pricing": True,
+        }
+    return {"input": None, "output": None, "cache_read": None,
+            "context": None, "source": None, "route_pricing": False}
+
+
+def _usd_per_token(cents_per_m: float | None) -> float | None:
+    if cents_per_m is None:
+        return None
+    return float(Decimal(str(cents_per_m)) / Decimal(100_000_000))
+
+
+# ------------------------------------------------------- catalog reconcile
+
+
+def _provider_models(conn: Connection, provider_id: str) -> list[dict]:
+    return [
+        dict(r) for r in conn.execute(
+            text(
+                "SELECT id, model_name, upstream_model_id, status, "
+                "gateway_model_id, input_price_cents_per_m, "
+                "output_price_cents_per_m, cache_read_price_cents_per_m, "
+                "context_tokens FROM catalog.model_catalog "
+                "WHERE source = 'central' AND provider_id = CAST(:pid AS uuid) "
+                "ORDER BY model_name"
+            ),
+            {"pid": provider_id},
+        ).mappings()
+    ]
+
+
+def _claim_name(conn: Connection, provider: dict, upstream_id: str) -> tuple:
+    """D-048-02 → (catalog name, row to adopt or None). The upstream id
+    itself unless another provider already holds that central name; then
+    ``<provider-name>/<id>``. A central row without provider (legacy or left
+    by a deleted provider) is adopted, so its approvals keep working."""
+    for candidate in (upstream_id, f"{provider['name']}/{upstream_id}"):
+        row = conn.execute(
+            text(
+                "SELECT id, model_name, provider_id, status, gateway_model_id, "
+                "input_price_cents_per_m, output_price_cents_per_m, "
+                "cache_read_price_cents_per_m, context_tokens "
+                "FROM catalog.model_catalog "
+                "WHERE source = 'central' AND model_name = :name"
+            ),
+            {"name": candidate},
+        ).mappings().first()
+        if row is None:
+            return candidate, None
+        if row["provider_id"] is None or str(row["provider_id"]) == str(provider["id"]):
+            return candidate, dict(row)
+    raise conflict(
+        f"Model '{upstream_id}' is already published under both "
+        f"'{upstream_id}' and '{provider['name']}/{upstream_id}'."
+    )
+
+
+def _write_model(conn: Connection, provider: dict, *, row_id: str | None,
+                 model_name: str, upstream_id: str, price: dict) -> str:
+    """Insert or update one central row of the provider → its id."""
+    params = {
+        "name": model_name,
+        "upstream": upstream_id,
+        "pid": str(provider["id"]),
+        "label": provider["display_name"] or provider["name"],
+        "cin": price["input"],
+        "cout": price["output"],
+        "cache": price["cache_read"],
+        "ctx": price["context"],
+        "psrc": price["source"],
+    }
+    if row_id is None:
+        return str(conn.execute(
+            text(
+                "INSERT INTO catalog.model_catalog "
+                "  (model_name, display_name, provider, input_price_cents_per_m, "
+                "   output_price_cents_per_m, cache_read_price_cents_per_m, "
+                "   context_tokens, status, source, provider_id, "
+                "   upstream_model_id, last_seen_at, price_source) "
+                "VALUES (:name, :upstream, :label, :cin, :cout, :cache, :ctx, "
+                "        'available', 'central', CAST(:pid AS uuid), :upstream, "
+                "        now(), :psrc) RETURNING id"
+            ),
+            params,
+        ).scalar_one())
+    conn.execute(
+        text(
+            "UPDATE catalog.model_catalog SET status = 'available', "
+            "  provider_id = CAST(:pid AS uuid), upstream_model_id = :upstream, "
+            "  provider = :label, input_price_cents_per_m = :cin, "
+            "  output_price_cents_per_m = :cout, "
+            "  cache_read_price_cents_per_m = :cache, "
+            "  context_tokens = COALESCE(context_tokens, :ctx), "
+            "  price_source = :psrc, "
+            "  last_seen_at = now(), updated_at = now() "
+            "WHERE id = CAST(:id AS uuid)"
+        ),
+        {**params, "id": row_id},
+    )
+    return row_id
+
+
+def _reconcile_catalog(conn: Connection, provider: dict,
+                       upstream_ids: list[str]) -> dict:
+    """Bring the provider's central rows in line with the live upstream
+    list (one transaction): add the new, restore the returning, retire the
+    vanished. → rows to route + names per change."""
+    existing = _provider_models(conn, str(provider["id"]))
+    by_upstream = {
+        (r["upstream_model_id"] or r["model_name"]): r for r in existing
+    }
+    added: list[str] = []
+    restored: list[str] = []
+    adopted: list[str] = []
+    repriced_names: list[str] = []
+    live: list[dict] = []
+    for upstream_id in upstream_ids:
+        current = by_upstream.get(upstream_id)
+        if current is not None:
+            name = current["model_name"]
+        else:
+            name, current = _claim_name(conn, provider, upstream_id)
+        price = _resolve_price(upstream_id, name, provider, current)
+        # D-048-11: the vendor changed its price → the row is re-priced and a
+        # route that carries its own price is rebuilt with it (_sync_routes).
+        repriced = (
+            current is not None and current["status"] == "available" and (
+                _num(current.get("input_price_cents_per_m")) != price["input"]
+                or _num(current.get("output_price_cents_per_m")) != price["output"]
+                or _num(current.get("cache_read_price_cents_per_m"))
+                != price["cache_read"]
+            )
+        )
+        if repriced:
+            repriced_names.append(name)
+        row_id = _write_model(
+            conn, provider,
+            row_id=str(current["id"]) if current is not None else None,
+            model_name=name, upstream_id=upstream_id, price=price,
+        )
+        if current is None:
+            added.append(name)
+        elif current["status"] != "available":
+            restored.append(name)
+        elif upstream_id not in by_upstream:
+            adopted.append(name)  # an unowned central row, now this provider's
+        live.append({
+            "id": row_id,
+            "model_name": name,
+            "upstream_model_id": upstream_id,
+            "gateway_model_id": current["gateway_model_id"] if current else None,
+            "price": price,
+            "repriced": repriced,
+        })
+    seen = set(upstream_ids)
+    retired: list[dict] = []
+    for row in existing:
+        if (row["upstream_model_id"] or row["model_name"]) in seen:
+            continue
+        if row["status"] == "available":
+            conn.execute(
+                text(
+                    "UPDATE catalog.model_catalog SET status = 'stale', "
+                    "updated_at = now() WHERE id = CAST(:id AS uuid)"
+                ),
+                {"id": str(row["id"])},
+            )
+        if row["status"] == "available" or row["gateway_model_id"]:
+            retired.append(row)
+    return {"live": live, "added": added, "restored": restored,
+            "adopted": adopted, "retired": retired, "repriced": repriced_names}
+
+
+def _set_route(engine: Engine, row_id: str, gateway_model_id: str | None) -> None:
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "UPDATE catalog.model_catalog SET gateway_model_id = :gmid, "
+                "updated_at = now() WHERE id = CAST(:id AS uuid)"
+            ),
+            {"gmid": gateway_model_id, "id": row_id},
+        )
+
+
+def _sync_routes(engine: Engine, litellm: LiteLLMClient, provider: dict,
+                 api_key: str, result: dict, gateway_ids: set[str],
+                 rebuild: bool) -> dict:
+    """D-048-04 — one LiteLLM DB route per available model of the provider.
+    A rebuild (new key/URL/prices) creates the new route BEFORE removing the
+    old one, so chats never lose their route."""
+    created = removed = 0
+    for model in result["live"]:
+        old = model["gateway_model_id"]
+        if (not rebuild and old and old in gateway_ids
+                and not (model.get("repriced") and model["price"]["route_pricing"])):
+            continue
+        price = model["price"]
+        new = litellm.add_model(
+            model_name=model["model_name"],
+            upstream_model=f"openai/{model['upstream_model_id']}",
+            api_base=route_base(provider["base_url"]),
+            api_key=api_key,
+            input_cost_per_token=(
+                _usd_per_token(price["input"]) if price["route_pricing"] else None
+            ),
+            output_cost_per_token=(
+                _usd_per_token(price["output"]) if price["route_pricing"] else None
+            ),
+        )
+        new_id = str(new.get("model_id") or "")
+        if not new_id:
+            raise service_unavailable(
+                f"LiteLLM /model/new returned no model_id for {model['model_name']}."
+            )
+        _set_route(engine, model["id"], new_id)
+        created += 1
+        if old and old != new_id and old in gateway_ids:
+            litellm.delete_model(old)
+            removed += 1
+    for row in result["retired"]:
+        if row["gateway_model_id"]:
+            litellm.delete_model(row["gateway_model_id"])
+            _set_route(engine, str(row["id"]), None)
+            removed += 1
+    return {"routes_created": created, "routes_removed": removed}
+
+
+def _record_sync(engine: Engine, provider_id: str, *, ok: bool,
+                 error: str | None, upstream: int | None) -> None:
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "UPDATE ops.model_providers SET last_synced_at = now(), "
+                "last_sync_status = :status, last_sync_error = :error, "
+                "upstream_models = COALESCE(:n, upstream_models) "
+                "WHERE id = CAST(:pid AS uuid)"
+            ),
+            {"status": "ok" if ok else "error", "error": error, "n": upstream,
+             "pid": provider_id},
+        )
+
+
+# --------------------------------------------------------------------- sync
+
+
+def sync_provider(
+    engine: Engine,
+    provider_id: str,
+    *,
+    litellm: LiteLLMClient | None = None,
+    trigger: str = "operator",
+    operator: dict | None = None,
+    rebuild_routes: bool = False,
+) -> dict:
+    """Sync one ACTIVE provider (D-048-05): REAL fetch of its model list,
+    catalog reconcile, gateway routes, sync status. Upstream or gateway
+    failures are recorded on the provider and returned (``ok: false``) —
+    never raised, never half-applied to the catalog."""
+    litellm = litellm or get_litellm()
+    with engine.begin() as conn:
+        provider = _provider_row(conn, provider_id, with_key=True)
+    if provider["status"] != "active":
+        raise validation_failed(
+            f"Model provider '{provider['name']}' is suspended — reactivate "
+            "it to sync its models."
+        )
+    previous = provider["last_sync_status"]
+    api_key = _decrypt_key(provider)
+    summary: dict[str, Any] = {
+        "provider_id": provider_id, "name": provider["name"],
+        "trigger": trigger,
+    }
+    try:
+        listed = fetch_upstream_models(provider["base_url"], api_key)
+        gateway_ids = {route["model_id"] for route in litellm.db_models()}
+    except Exception as exc:  # noqa: BLE001 - recorded, nothing changes
+        error = _scrub(_error_text(exc), api_key)[:500]
+        _record_sync(engine, provider_id, ok=False, error=error, upstream=None)
+        summary.update({"ok": False, "error": error})
+        if trigger != "schedule" or previous != "error":
+            _audit_sync(engine, summary, operator)
+        return summary
+    # The gateway serves chat: ids LiteLLM's cost map knows as embeddings,
+    # images, audio… are not published as models.
+    upstream_ids = [u for u in listed if not huawei_pricing.is_non_chat(u)]
+
+    with engine.begin() as conn:
+        result = _reconcile_catalog(conn, provider, upstream_ids)
+    summary.update({
+        "upstream_models": len(upstream_ids),
+        "skipped_non_chat": len(listed) - len(upstream_ids),
+        "models": sorted(m["model_name"] for m in result["live"]),
+        "added": result["added"],
+        "restored": result["restored"],
+        "adopted": result["adopted"],
+        "retired": sorted(r["model_name"] for r in result["retired"]),
+        "repriced": result["repriced"],
+    })
+    try:
+        summary.update(_sync_routes(
+            engine, litellm, provider, api_key, result, gateway_ids,
+            rebuild_routes,
+        ))
+    except Exception as exc:  # noqa: BLE001 - the next sync retries routes
+        error = "Gateway: " + _scrub(_error_text(exc), api_key)[:480]
+        _record_sync(engine, provider_id, ok=False, error=error,
+                     upstream=len(upstream_ids))
+        summary.update({"ok": False, "error": error})
+        _audit_sync(engine, summary, operator)
+        return summary
+
+    _record_sync(engine, provider_id, ok=True, error=None,
+                 upstream=len(upstream_ids))
+    summary["ok"] = True
+    changed = bool(
+        summary["added"] or summary["restored"] or summary["adopted"]
+        or summary["retired"] or summary["repriced"]
+        or summary.get("routes_created") or summary.get("routes_removed")
+    )
+    if trigger != "schedule" or changed or previous != "ok":
+        _audit_sync(engine, summary, operator)
+    if any(huawei_pricing.published_price(m) for m in summary["added"]):
+        # New MaaS model with a published price: refresh LiteLLM's cost map
+        # now instead of waiting for its own reload. Best effort.
+        try:
+            huawei_pricing.sync_now()
+        except Exception:  # noqa: BLE001
+            pass
+    return summary
+
+
+def _audit_sync(engine: Engine, summary: dict, operator: dict | None) -> None:
+    with engine.begin() as conn:
+        provider_audit.emit(
+            conn,
+            action="provider.refreshed",
+            **_operator_ids(operator),
+            payload={k: v for k, v in summary.items() if k != "models"},
+        )
+
+
+def sync_due_providers(engine: Engine, *, hours: float,
+                       litellm: LiteLLMClient | None = None) -> list[dict]:
+    """The automatic leg (jobs worker): sync every ACTIVE provider whose last
+    sync is older than ``hours`` (restart-safe — the due time lives in the
+    row, not in the process). One provider's failure never blocks the rest."""
+    with engine.begin() as conn:
+        due = [
+            str(r["id"]) for r in conn.execute(
+                text(
+                    "SELECT id FROM ops.model_providers WHERE status = 'active' "
+                    "AND (last_synced_at IS NULL OR last_synced_at < "
+                    "     now() - make_interval(secs => :secs)) "
+                    "ORDER BY created_at"
+                ),
+                {"secs": max(float(hours), 0.05) * 3600.0},
+            ).mappings()
+        ]
+    results = []
+    for provider_id in due:
+        try:
+            results.append(sync_provider(
+                engine, provider_id, litellm=litellm, trigger="schedule",
+            ))
+        except Exception as exc:  # noqa: BLE001 - containment per provider
+            results.append({"provider_id": provider_id, "ok": False,
+                            "error": _error_text(exc)})
+    return results
+
+
+def _refresh_prices_if_due(engine: Engine) -> None:
+    """D-048-11, best effort: fetch the vendors' published prices when they
+    were never fetched or are older than ``price_refresh_hours``, so a new
+    provider's first sync already prices its models. Never blocks the sync."""
+    from ..config import get_settings
+
+    try:
+        report = price_catalog.refresh(
+            engine, max_age_hours=get_settings().price_refresh_hours,
+        )
+        if report.get("changed"):
+            huawei_pricing.sync_now()  # LiteLLM reloads the served cost map
+    except Exception:  # noqa: BLE001 - prices refresh on their own schedule
+        pass
+
+
+def refresh_prices(
+    engine: Engine,
+    *,
+    force: bool = False,
+    trigger: str = "operator",
+    operator: dict | None = None,
+    litellm: LiteLLMClient | None = None,
+    max_age_hours: float | None = None,
+) -> dict:
+    """D-048-11 — fetch the prices the vendors PUBLISH (Huawei MaaS billing
+    page, LiteLLM's price catalog for OpenAI / DeepSeek / …) when due or
+    forced. When a source now publishes different prices, LiteLLM reloads the
+    served cost map and every active provider re-syncs, so the catalog and the
+    gateway routes carry the new prices. A failed source is recorded and its
+    last good copy stays (the bundled prices are the floor): never raises
+    for an upstream failure, never invents a price."""
+    from ..config import get_settings
+
+    hours = (max_age_hours if max_age_hours is not None
+             else get_settings().price_refresh_hours)
+    report = price_catalog.refresh(engine, max_age_hours=hours, force=force)
+    out: dict[str, Any] = {"trigger": trigger, **report, "providers": []}
+    if report["changed"]:
+        try:
+            huawei_pricing.sync_now()
+            out["cost_map_reloaded"] = True
+        except Exception as exc:  # noqa: BLE001 - LiteLLM reloads on its own
+            out["cost_map_reloaded"] = False
+            out["cost_map_error"] = _error_text(exc)[:300]
+        with engine.begin() as conn:
+            active = [
+                str(r[0]) for r in conn.execute(text(
+                    "SELECT id FROM ops.model_providers WHERE status = 'active' "
+                    "ORDER BY created_at"
+                ))
+            ]
+        for provider_id in active:
+            try:
+                result = sync_provider(engine, provider_id, litellm=litellm,
+                                       trigger="prices", operator=operator)
+            except Exception as exc:  # noqa: BLE001 - containment per provider
+                result = {"provider_id": provider_id, "ok": False,
+                          "error": _error_text(exc)}
+            out["providers"].append({
+                key: result.get(key)
+                for key in ("provider_id", "name", "ok", "error", "repriced")
+            })
+    if report["changed"] or trigger != "schedule":
+        with engine.begin() as conn:
+            provider_audit.emit(
+                conn,
+                action="prices.refreshed",
+                **_operator_ids(operator),
+                payload={
+                    "trigger": trigger,
+                    "changed": report["changed"],
+                    "sources": report["sources"],
+                    "providers": out["providers"],
+                },
+            )
+    out["price_sources"] = price_catalog.status(engine)
+    return out
+
+
+def _retire_all(engine: Engine, litellm: LiteLLMClient,
+                provider_id: str) -> dict:
+    """Suspend/delete: remove every route of the provider FIRST (fail-closed:
+    an unreachable gateway aborts with nothing changed), then retire its
+    available models."""
+    with engine.begin() as conn:
+        rows = _provider_models(conn, provider_id)
+    removed = 0
+    for row in rows:
+        if row["gateway_model_id"]:
+            litellm.delete_model(row["gateway_model_id"])
+            _set_route(engine, str(row["id"]), None)
+            removed += 1
+    retired = []
+    with engine.begin() as conn:
+        for row in rows:
+            if row["status"] == "available":
+                conn.execute(
+                    text(
+                        "UPDATE catalog.model_catalog SET status = 'stale', "
+                        "updated_at = now() WHERE id = CAST(:id AS uuid)"
+                    ),
+                    {"id": str(row["id"])},
+                )
+                retired.append(row["model_name"])
+    return {"retired": retired, "routes_removed": removed}
+
+
+# ------------------------------------------------------------ provider CRUD
 
 
 def create_provider(
@@ -101,730 +793,163 @@ def create_provider(
     base_url: str,
     api_key: str,
     display_name: str | None = None,
+    preset: str | None = None,
     input_price_cents_per_m=None,
     output_price_cents_per_m=None,
     operator: dict | None = None,
+    litellm: LiteLLMClient | None = None,
+    sync: bool = True,
 ) -> dict:
-    """Register a model provider. The key is stored ONLY as an envelope
-    ciphertext (vault crypto); it is never returned, logged nor audited."""
-    from ..config import get_settings
-    from ..vault import crypto
-
-    name = (name or "").strip()
-    if not name:
-        raise validation_failed("Provider name is required.")
+    """Register a provider (key as envelope ciphertext only) and sync it at
+    once: its models reach every organization's Model Access."""
+    name = _validate_name(name)
     if not api_key or not api_key.strip():
-        raise validation_failed("Provider API key is required.")
+        raise validation_failed("API key is required.")
     base_url = _validate_base_url(base_url)
-    cin, cout = _validate_prices(
-        input_price_cents_per_m, output_price_cents_per_m
-    )
-
-    kek = crypto.load_kek(get_settings().vault_kek_b64)
-    secret, dek, nonce, key_id = crypto.encrypt_secret(
-        api_key.strip().encode(), kek, get_settings().vault_key_id
-    )
+    preset = _validate_preset(preset)
+    cin, cout = _validate_prices(input_price_cents_per_m, output_price_cents_per_m)
+    secret, dek, nonce, key_id = _encrypt_key(api_key)
+    display = (display_name or "").strip() or None
 
     with engine.begin() as conn:
-        existing = conn.execute(
+        if conn.execute(
             text("SELECT 1 FROM ops.model_providers WHERE name = :n"),
             {"n": name},
-        ).first()
-        if existing is not None:
+        ).first() is not None:
             raise conflict(f"A model provider named '{name}' already exists.")
-        inserted = conn.execute(
+        provider_id = str(conn.execute(
             text(
                 "INSERT INTO ops.model_providers "
-                "  (name, display_name, base_url, ciphertext_secret, "
+                "  (name, display_name, preset, base_url, ciphertext_secret, "
                 "   ciphertext_dek, nonce, key_id, input_price_cents_per_m, "
                 "   output_price_cents_per_m) "
-                "VALUES (:name, :display, :url, :sec, :dek, :nonce, :key_id, "
-                "        :cin, :cout) RETURNING id, created_at"
+                "VALUES (:name, :display, :preset, :url, :sec, :dek, :nonce, "
+                "        :key_id, :cin, :cout) RETURNING id"
             ),
-            {
-                "name": name,
-                "display": (display_name or "").strip() or None,
-                "url": base_url,
-                "sec": secret,
-                "dek": dek,
-                "nonce": nonce,
-                "key_id": key_id,
-                "cin": cin,
-                "cout": cout,
-            },
-        ).mappings().first()
-        provider_id = str(inserted["id"])
+            {"name": name, "display": display, "preset": preset,
+             "url": base_url, "sec": secret, "dek": dek, "nonce": nonce,
+             "key_id": key_id, "cin": cin, "cout": cout},
+        ).scalar_one())
         provider_audit.emit(
             conn,
             action="provider.created",
-            operator_id=(operator or {}).get("operator_id"),
-            username=(operator or {}).get("username"),
-            payload={
-                "provider_id": provider_id,
-                "name": name,
-                "base_url": base_url,
-            },  # never the key
+            **_operator_ids(operator),
+            payload={"provider_id": provider_id, "name": name,
+                     "base_url": base_url, "preset": preset},  # never the key
         )
-    return {
-        "id": provider_id,
-        "name": name,
-        "display_name": display_name or None,
-        "base_url": base_url,
-        "status": "active",
-        "input_price_cents_per_m": cin,
-        "output_price_cents_per_m": cout,
-    }
-
-
-def list_providers(engine: Engine, migrator_engine: Engine | None = None) -> list[dict]:
-    """All providers with model/tenant counts — NO key material.
-
-    ``catalog.model_catalog`` vive bajo RLS por tenant (AC-032-07): el plano
-    provider NO tiene contexto de tenant, así que el conteo de modelos
-    disponibles es una lectura cross-tenant y debe correr en la conexión
-    migrator (BYPASSRLS, D-CP-10/D-ONB-10 — mismo patrón que el slug de
-    tenants). Sin eso la columna "models" de la UI siempre muestra 0.
-    """
-    if migrator_engine is not None:
-        with migrator_engine.connect() as conn:
-            rows = conn.execute(
-                text(
-                    "SELECT mp.id, mp.name, mp.display_name, mp.base_url, "
-                    "mp.status, mp.input_price_cents_per_m, "
-                    "mp.output_price_cents_per_m, mp.created_at, "
-                    "(SELECT count(*) FROM ops.model_provider_tenants mpt "
-                    "  WHERE mpt.provider_id = mp.id AND mpt.enabled) "
-                    "  AS enabled_tenants, "
-                    "(SELECT count(*) FROM catalog.model_catalog mc "
-                    "  WHERE mc.provider_id = mp.id AND mc.status = 'available') "
-                    "  AS available_models "
-                    "FROM ops.model_providers mp ORDER BY mp.created_at"
-                )
-            ).mappings()
-    else:  # pragma: no cover - engine-only path kept for backwards compat
-        with engine.begin() as conn:
-            rows = conn.execute(
-                text(
-                    "SELECT mp.id, mp.name, mp.display_name, mp.base_url, "
-                    "mp.status, mp.input_price_cents_per_m, "
-                    "mp.output_price_cents_per_m, mp.created_at, "
-                    "(SELECT count(*) FROM ops.model_provider_tenants mpt "
-                    "  WHERE mpt.provider_id = mp.id AND mpt.enabled) "
-                    "  AS enabled_tenants, "
-                    "(SELECT count(*) FROM catalog.model_catalog mc "
-                    "  WHERE mc.provider_id = mp.id AND mc.status = 'available') "
-                    "  AS available_models "
-                    "FROM ops.model_providers mp ORDER BY mp.created_at"
-                )
-            ).mappings()
-    return [
-        {
-            "id": str(r["id"]),
-            "name": r["name"],
-            "display_name": r["display_name"],
-            "base_url": r["base_url"],
-            "status": r["status"],
-            "input_price_cents_per_m": r["input_price_cents_per_m"],
-            "output_price_cents_per_m": r["output_price_cents_per_m"],
-            "enabled_tenants": int(r["enabled_tenants"]),
-            "available_models": int(r["available_models"]),
-        }
-        for r in rows
-    ]
-
-
-def get_provider(engine: Engine, provider_id: str,
-                 migrator_engine: Engine | None = None) -> dict:
-    """Detail: provider (no key) + discovered models per tenant + enabled
-    tenants (slug resolved cross-tenant via the migrator by the caller).
-
-    Los modelos viven en ``catalog.model_catalog`` bajo RLS por tenant: la
-    lectura es cross-tenant (todas las filas del proveedor, de todos los
-    clientes) y corre en la conexión migrator (BYPASSRLS) cuando el router
-    la provee — sin eso el detalle siempre llega sin modelos.
-    """
+    result: dict[str, Any] = {}
+    if sync:
+        # D-048-11: published prices first (only when never fetched or stale).
+        _refresh_prices_if_due(engine)
+        result["sync"] = sync_provider(
+            engine, provider_id, litellm=litellm, trigger="create",
+            operator=operator,
+        )
     with engine.begin() as conn:
-        row = _provider_row(conn, provider_id)
-        tenants = conn.execute(
-            text(
-                "SELECT tenant_id, enabled, enabled_at, disabled_at "
-                "FROM ops.model_provider_tenants "
-                "WHERE provider_id = CAST(:pid AS uuid) ORDER BY enabled_at"
-            ),
-            {"pid": provider_id},
-        ).mappings()
-    models: list = []
-    if migrator_engine is not None:
-        with migrator_engine.connect() as conn:
-            models = conn.execute(
-                text(
-                    "SELECT mc.model_name, mc.display_name, mc.status, "
-                    "mc.tenant_id, mc.last_seen_at, mc.gateway_model_id "
-                    "FROM catalog.model_catalog mc "
-                    "WHERE mc.provider_id = CAST(:pid AS uuid) "
-                    "ORDER BY mc.model_name, mc.tenant_id"
-                ),
-                {"pid": provider_id},
-            ).mappings().all()
-    return {
-        "id": str(row["id"]),
-        "name": row["name"],
-        "display_name": row["display_name"],
-        "base_url": row["base_url"],
-        "status": row["status"],
-        "input_price_cents_per_m": row["input_price_cents_per_m"],
-        "output_price_cents_per_m": row["output_price_cents_per_m"],
-        "models": [
-            {
-                "model_name": m["model_name"],
-                "display_name": m["display_name"],
-                "status": m["status"],
-                "tenant_id": str(m["tenant_id"]) if m["tenant_id"] else None,
-                "last_seen_at": (
-                    m["last_seen_at"].isoformat() if m["last_seen_at"] else None
-                ),
-            }
-            for m in models
-        ],
-        "tenants": [
-            {
-                "tenant_id": str(t["tenant_id"]),
-                "enabled": bool(t["enabled"]),
-                "enabled_at": t["enabled_at"].isoformat(),
-                "disabled_at": (
-                    t["disabled_at"].isoformat() if t["disabled_at"] else None
-                ),
-            }
-            for t in tenants
-        ],
-    }
+        result.update(_public(_provider_row(conn, provider_id)))
+    return result
 
 
-# ------------------------------------------------------------- enablement
-
-
-def _resolve_tenant(migrator_engine: Engine, tenant_ref: str) -> dict:
-    """Cross-tenant slug/id lookup (trust_migrator ONLY, D-ONB-10)."""
-    with migrator_engine.connect() as conn:
-        row = conn.execute(
-            text(
-                "SELECT id, slug, name, status FROM tenants "
-                "WHERE slug = :ref OR id::text = :ref"
-            ),
-            {"ref": (tenant_ref or "").strip()},
-        ).mappings().first()
-    if row is None:
-        raise not_found("Tenant not found.")
-    if row["status"] != "active":
-        raise validation_failed(
-            f"Tenant '{row['slug']}' is not active (status: {row['status']})."
-        )
-    return {
-        "id": str(row["id"]), "slug": row["slug"], "name": row["name"],
-    }
-
-
-def enabled_tenant_ids(conn: Connection, provider_id: str) -> list[str]:
-    rows = conn.execute(
-        text(
-            "SELECT tenant_id FROM ops.model_provider_tenants "
-            "WHERE provider_id = CAST(:pid AS uuid) AND enabled "
-            "ORDER BY enabled_at"
-        ),
-        {"pid": provider_id},
-    ).mappings()
-    return sorted(str(r["tenant_id"]) for r in rows)
-
-
-def _upsert_provider_row(
-    conn: Connection,
-    *,
-    tenant_id: str,
-    provider_id: str,
-    provider_name: str,
-    upstream_id: str,
-    input_cents,
-    output_cents,
-) -> str:
-    """Insert/restore one provider catalog row (tenant-scoped tx) → name."""
-    model_name = f"prov:{provider_id}:{upstream_id}"
-    conn.execute(
-        text(
-            "INSERT INTO catalog.model_catalog "
-            "  (model_name, display_name, provider, "
-            "   input_price_cents_per_m, output_price_cents_per_m, status, "
-            "   tenant_id, provider_id, source, last_seen_at) "
-            "VALUES (:name, :display, :provider, :cin, :cout, 'available', "
-            "        CAST(:tid AS uuid), CAST(:pid AS uuid), 'provider', now()) "
-            "ON CONFLICT (tenant_id, model_name) WHERE source = 'provider' "
-            "DO UPDATE SET status = 'available', last_seen_at = now(), "
-            "  display_name = EXCLUDED.display_name, "
-            "  provider = EXCLUDED.provider, "
-            "  input_price_cents_per_m = EXCLUDED.input_price_cents_per_m, "
-            "  output_price_cents_per_m = EXCLUDED.output_price_cents_per_m, "
-            "  updated_at = now()"
-        ),
-        {
-            "name": model_name,
-            "display": upstream_id,
-            "provider": provider_name,
-            "cin": input_cents,
-            "cout": output_cents,
-            "tid": tenant_id,
-            "pid": provider_id,
-        },
-    )
-    return model_name
-
-
-def _provider_rows_for_tenant(
-    conn: Connection, tenant_id: str, provider_id: str
-) -> list[dict]:
-    return [
-        dict(r)
-        for r in conn.execute(
-            text(
-                "SELECT id, model_name, status, gateway_model_id "
-                "FROM catalog.model_catalog "
-                "WHERE source = 'provider' AND tenant_id = CAST(:tid AS uuid) "
-                "AND provider_id = CAST(:pid AS uuid)"
-            ),
-            {"tid": tenant_id, "pid": provider_id},
-        ).mappings()
-    ]
-
-
-def _approve_missing_org_rows(
-    conn: Connection, tenant_id: str, model_names: list[str]
-) -> int:
-    """Org-level approval (mode='provider') for the discovered models that
-    have NO model_access row at org level — a previous admin revocation is
-    NEVER re-approved (a revoke must not relax, D-GOV-11)."""
-    approved = 0
-    for name in model_names:
-        row = conn.execute(
-            text(
-                "SELECT mc.id FROM catalog.model_catalog mc "
-                "WHERE mc.model_name = :name AND mc.tenant_id "
-                "  = CAST(:tid AS uuid) AND mc.source = 'provider'"
-            ),
-            {"name": name, "tid": tenant_id},
-        ).mappings().first()
-        if row is None:
-            continue
-        existing = conn.execute(
-            text(
-                "SELECT id FROM model_access WHERE level = 'org' "
-                "AND model_id = CAST(:mid AS uuid)"
-            ),
-            {"mid": str(row["id"])},
-        ).mappings().first()
-        if existing is not None:
-            continue
-        conn.execute(
-            text(
-                "INSERT INTO model_access (tenant_id, model_id, level, "
-                "mode, status) VALUES (CAST(:tid AS uuid), "
-                "CAST(:mid AS uuid), 'org', 'provider', 'approved')"
-            ),
-            {"tid": tenant_id, "mid": str(row["id"])},
-        )
-        audit.emit(
-            conn, tenant_id=tenant_id, actor_role="provider",
-            action="model.approved", target_type="model", target_id=name,
-            payload={"level": "org", "mode": "provider",
-                     "via": "provider_enablement"},
-        )
-        approved += 1
-    return approved
-
-
-def _register_gateway_models(
-    litellm: LiteLLMClient, row: dict, api_key: str,
-    upstream_ids: list[str], registered: dict[str, str],
-) -> dict[str, str]:
-    """Idempotent gateway registration shared across tenants →
-    {model_name: gateway_model_id}."""
-    for upstream_id in upstream_ids:
-        model_name = f"prov:{row['id']}:{upstream_id}"
-        if model_name in registered:
-            continue
-        created = litellm.add_model(
-            model_name=model_name,
-            upstream_model=f"openai/{upstream_id}",
-            api_base=row["base_url"],
-            api_key=api_key,
-            input_cost_per_token=(
-                float(row["input_price_cents_per_m"]) / 100.0 / 1_000_000.0
-                if row["input_price_cents_per_m"] is not None else None
-            ),
-            output_cost_per_token=(
-                float(row["output_price_cents_per_m"]) / 100.0 / 1_000_000.0
-                if row["output_price_cents_per_m"] is not None else None
-            ),
-        )
-        gateway_model_id = str(created.get("model_id") or "")
-        if gateway_model_id:
-            registered[model_name] = gateway_model_id
-    return registered
-
-
-def _sync_tenant_rows(
-    conn: Connection,
-    *,
-    tenant_id: str,
-    provider_row: dict,
-    upstream_ids: list[str],
-    registered: dict[str, str],
-    actor_role: str = "provider",
-    approve_missing: bool = False,
-) -> dict:
-    """Sync ONE tenant's provider rows on the GIVEN connection (the caller
-    owns the transaction — provider context wraps it in tenant_tx; the
-    per-tenant refresh leg passes the job's tenant-scoped conn): upsert
-    discovered rows, stale the vanished, persist gateway ids, (optionally)
-    approve new org rows, audit."""
-    discovered: list[str] = []
-    for upstream_id in upstream_ids:
-        discovered.append(
-            _upsert_provider_row(
-                conn,
-                tenant_id=tenant_id,
-                provider_id=str(provider_row["id"]),
-                provider_name=provider_row["name"],
-                upstream_id=upstream_id,
-                input_cents=provider_row["input_price_cents_per_m"],
-                output_cents=provider_row["output_price_cents_per_m"],
-            )
-        )
-    for name, gmid in registered.items():
-        conn.execute(
-            text(
-                "UPDATE catalog.model_catalog SET gateway_model_id = :gmid "
-                "WHERE model_name = :name AND tenant_id = CAST(:tid AS uuid)"
-            ),
-            {"gmid": gmid, "name": name, "tid": tenant_id},
-        )
-    stale = 0
-    seen = set(discovered)
-    for existing in _provider_rows_for_tenant(
-        conn, tenant_id, str(provider_row["id"])
-    ):
-        if existing["model_name"] in seen or existing["status"] in (
-            "stale", "removed",
-        ):
-            continue
-        conn.execute(
-            text(
-                "UPDATE catalog.model_catalog SET status = 'stale', "
-                "updated_at = now() WHERE id = CAST(:id AS uuid)"
-            ),
-            {"id": str(existing["id"])},
-        )
-        stale += 1
-    approved = 0
-    if approve_missing:
-        approved = _approve_missing_org_rows(conn, tenant_id, discovered)
-    audit.emit(
-        conn, tenant_id=tenant_id, actor_role=actor_role,
-        action="model.catalog_refreshed", target_type="model_provider",
-        target_id=str(provider_row["id"]),
-        payload={
-            "scope": "provider", "provider_id": str(provider_row["id"]),
-            "provider": provider_row["name"],
-            "discovered": len(discovered), "stale": stale,
-            "approved": approved,
-        },
-    )
-    return {"discovered": len(discovered), "stale": stale,
-            "approved": approved, "models": discovered}
-
-
-def refresh_provider(
+def update_provider(
     engine: Engine,
     provider_id: str,
+    changes: dict,
     *,
-    litellm: LiteLLMClient | None = None,
     operator: dict | None = None,
-) -> dict:
-    """REAL fetch GET {base_url}/models; sync the rows of EVERY enabled
-    tenant + the shared gateway registrations. Fail-closed: an unreachable
-    upstream is a 503 and nothing is invented (constitution I)."""
-    litellm = litellm or get_litellm()
-    with engine.begin() as conn:
-        row = _load_provider_with_key(conn, provider_id)
-    if row["status"] != "active":
-        raise validation_failed(
-            f"Model provider '{row['name']}' is disabled — reactivate it "
-            "before refreshing."
-        )
-    api_key = _decrypt_key(row)  # in memory, per use
-    upstream_ids = fetch_upstream_models(row["base_url"], api_key)
-
-    registered: dict[str, str] = {
-        name: gmid for name, gmid in litellm.db_model_ids().items()
-        if name.startswith(f"prov:{provider_id}:")
-    }
-    _register_gateway_models(
-        litellm, row, api_key, upstream_ids, registered
-    )
-
-    tenants = []
-    with engine.begin() as conn:
-        enabled = enabled_tenant_ids(conn, provider_id)
-    for tenant_id in enabled:
-        with tenant_tx(engine, tenant_id) as conn:
-            tenants.append(
-                _sync_tenant_rows(
-                    conn, tenant_id=tenant_id, provider_row=row,
-                    upstream_ids=upstream_ids, registered=registered,
-                )
-            )
-
-    with engine.begin() as conn:
-        provider_audit.emit(
-            conn,
-            action="provider.refreshed",
-            operator_id=(operator or {}).get("operator_id"),
-            username=(operator or {}).get("username"),
-            payload={
-                "provider_id": provider_id, "name": row["name"],
-                "upstream_models": len(upstream_ids),
-                "tenants": len(tenants),
-            },  # never the key
-        )
-    return {
-        "provider_id": provider_id, "name": row["name"],
-        "upstream_models": len(upstream_ids), "tenants": tenants,
-        "models": sorted(upstream_ids),
-    }
-
-
-def enable_for_tenant(
-    engine: Engine,
-    migrator_engine: Engine,
-    provider_id: str,
-    tenant_ref: str,
-    *,
     litellm: LiteLLMClient | None = None,
-    operator: dict | None = None,
 ) -> dict:
-    """Enable the provider for one client: enablement row + REAL discovery
-    for that tenant + org approvals of the discovered models (D-036-03)."""
-    litellm = litellm or get_litellm()
-    tenant = _resolve_tenant(migrator_engine, tenant_ref)
+    """Edit display name, URL, key or default prices (D-048-07). A new key or
+    URL is probed FIRST: a connection that does not work is never saved. Then
+    the provider re-syncs and its routes are rebuilt (new before old)."""
     with engine.begin() as conn:
-        row = _load_provider_with_key(conn, provider_id)
-    if row["status"] != "active":
-        raise validation_failed(
-            f"Model provider '{row['name']}' is disabled."
+        current = _provider_row(conn, provider_id, with_key=True)
+    updates: dict[str, Any] = {}
+    fields: list[str] = []
+    if "display_name" in changes:
+        updates["display_name"] = (changes["display_name"] or "").strip() or None
+        fields.append("display_name")
+    base_url = current["base_url"]
+    if changes.get("base_url") is not None:
+        base_url = _validate_base_url(changes["base_url"])
+        if base_url != current["base_url"]:
+            updates["base_url"] = base_url
+            fields.append("base_url")
+    new_key = (changes.get("api_key") or "").strip() or None
+    if new_key is not None:
+        fields.append("api_key")
+    if "input_price_cents_per_m" in changes or "output_price_cents_per_m" in changes:
+        cin, cout = _validate_prices(
+            changes.get("input_price_cents_per_m"),
+            changes.get("output_price_cents_per_m"),
         )
-    with engine.begin() as conn:
-        existing = conn.execute(
-            text(
-                "SELECT enabled FROM ops.model_provider_tenants "
-                "WHERE provider_id = CAST(:pid AS uuid) "
-                "AND tenant_id = CAST(:tid AS uuid)"
-            ),
-            {"pid": provider_id, "tid": tenant["id"]},
-        ).mappings().first()
-        if existing is not None and existing["enabled"]:
-            raise conflict(
-                f"Provider '{row['name']}' is already enabled for tenant "
-                f"'{tenant['slug']}'."
+        updates["input_price_cents_per_m"] = cin
+        updates["output_price_cents_per_m"] = cout
+        fields.append("default_prices")
+    if not fields:
+        raise validation_failed("Nothing to update.")
+
+    connection_changed = "base_url" in updates or new_key is not None
+    if connection_changed:
+        probe = probe_upstream(base_url, new_key or _decrypt_key(current))
+        if not probe["ok"]:
+            raise validation_failed(
+                f"The new connection does not work, nothing was saved: "
+                f"{probe['error']}"
             )
+    if new_key is not None:
+        secret, dek, nonce, key_id = _encrypt_key(new_key)
+        updates.update({"ciphertext_secret": secret, "ciphertext_dek": dek,
+                        "nonce": nonce, "key_id": key_id})
+
+    assignments = ", ".join(f"{column} = :{column}" for column in updates)
+    with engine.begin() as conn:
         conn.execute(
             text(
-                "INSERT INTO ops.model_provider_tenants "
-                "  (provider_id, tenant_id, enabled, enabled_at, disabled_at) "
-                "VALUES (CAST(:pid AS uuid), CAST(:tid AS uuid), true, now(), "
-                "        NULL) "
-                "ON CONFLICT (provider_id, tenant_id) DO UPDATE SET "
-                "  enabled = true, enabled_at = now(), disabled_at = NULL"
+                f"UPDATE ops.model_providers SET {assignments}, "
+                "updated_at = now() WHERE id = CAST(:pid AS uuid)"
             ),
-            {"pid": provider_id, "tid": tenant["id"]},
+            {**updates, "pid": provider_id},
         )
         provider_audit.emit(
             conn,
-            action="provider.tenant_enabled",
-            operator_id=(operator or {}).get("operator_id"),
-            username=(operator or {}).get("username"),
-            payload={"provider_id": provider_id,
-                     "tenant_id": tenant["id"], "slug": tenant["slug"]},
+            action="provider.updated",
+            **_operator_ids(operator),
+            payload={"provider_id": provider_id, "name": current["name"],
+                     "fields": fields},  # names of the fields, never values
         )
-
-    api_key = _decrypt_key(row)
-    upstream_ids = fetch_upstream_models(row["base_url"], api_key)
-    registered: dict[str, str] = {
-        name: gmid for name, gmid in litellm.db_model_ids().items()
-        if name.startswith(f"prov:{provider_id}:")
-    }
-    _register_gateway_models(litellm, row, api_key, upstream_ids, registered)
-    with tenant_tx(engine, tenant["id"]) as conn:
-        sync = _sync_tenant_rows(
-            conn, tenant_id=tenant["id"], provider_row=row,
-            upstream_ids=upstream_ids, registered=registered,
-            approve_missing=True,
+    result: dict[str, Any] = {}
+    if current["status"] == "active":
+        result["sync"] = sync_provider(
+            engine, provider_id, litellm=litellm, trigger="update",
+            operator=operator,
+            rebuild_routes=connection_changed or "default_prices" in fields,
         )
-        audit.emit(
-            conn, tenant_id=tenant["id"], actor_role="provider",
-            action="model.provider_enabled", target_type="model_provider",
-            target_id=provider_id,
-            payload={"provider": row["name"],
-                     "discovered": sync["discovered"],
-                     "approved": sync["approved"]},
-        )
-    return {"tenant": tenant, "provider_id": provider_id,
-            "provider": row["name"], **sync}
-
-
-def _other_tenants_keep_model(
-    migrator_engine: Engine, provider_id: str, tenant_id: str, model_name: str
-) -> bool:
-    """Cross-tenant read (BYPASSRLS migrator): does any OTHER enabled tenant
-    still hold this provider model available? Shared gateway routes may be
-    deleted only when the last consumer is gone (D-036-02)."""
-    with migrator_engine.connect() as conn:
-        row = conn.execute(
-            text(
-                "SELECT 1 FROM catalog.model_catalog mc "
-                "JOIN ops.model_provider_tenants mpt "
-                "  ON mpt.tenant_id = mc.tenant_id "
-                " AND mpt.provider_id = mc.provider_id AND mpt.enabled "
-                "WHERE mc.source = 'provider' AND mc.model_name = :name "
-                "AND mc.status = 'available' "
-                "AND mc.tenant_id <> CAST(:tid AS uuid) LIMIT 1"
-            ),
-            {"name": model_name, "tid": tenant_id},
-        ).first()
-    return row is not None
-
-
-def disable_for_tenant(
-    engine: Engine,
-    migrator_engine: Engine,
-    provider_id: str,
-    tenant_id: str,
-    *,
-    litellm: LiteLLMClient | None = None,
-    operator: dict | None = None,
-) -> dict:
-    """Disable for one client: the tenant's rows go stale (fail-closed:
-    out of the effective set immediately); shared gateway routes are
-    deleted only when this was the last consumer. Idempotent."""
-    litellm = litellm or get_litellm()
     with engine.begin() as conn:
-        row = _provider_row(conn, provider_id)
-        existing = conn.execute(
-            text(
-                "SELECT enabled FROM ops.model_provider_tenants "
-                "WHERE provider_id = CAST(:pid AS uuid) "
-                "AND tenant_id = CAST(:tid AS uuid)"
-            ),
-            {"pid": provider_id, "tid": tenant_id},
-        ).mappings().first()
-        if existing is None:
-            raise not_found(
-                "This provider is not enabled for that tenant."
-            )
-
-    stale = 0
-    freed: list[str] = []
-    with tenant_tx(engine, tenant_id) as conn:
-        for r in _provider_rows_for_tenant(conn, tenant_id, provider_id):
-            if r["status"] in ("stale", "removed"):
-                continue
-            conn.execute(
-                text(
-                    "UPDATE catalog.model_catalog SET status = 'stale', "
-                    "updated_at = now() WHERE id = CAST(:id AS uuid)"
-                ),
-                {"id": str(r["id"])},
-            )
-            stale += 1
-        audit.emit(
-            conn, tenant_id=tenant_id, actor_role="provider",
-            action="model.provider_disabled", target_type="model_provider",
-            target_id=provider_id,
-            payload={"provider": row["name"], "stale": stale},
-        )
-
-    # Shared gateway cleanup: only models no other enabled tenant uses.
-    with migrator_engine.connect() as conn:
-        names = [
-            r["model_name"]
-            for r in conn.execute(
-                text(
-                    "SELECT DISTINCT mc.model_name, mc.gateway_model_id "
-                    "FROM catalog.model_catalog mc "
-                    "WHERE mc.source = 'provider' "
-                    "AND mc.provider_id = CAST(:pid AS uuid) "
-                    "AND mc.tenant_id = CAST(:tid AS uuid) "
-                    "AND mc.gateway_model_id IS NOT NULL"
-                ),
-                {"pid": provider_id, "tid": tenant_id},
-            ).mappings()
-        ]
-    for name in names:
-        if not _other_tenants_keep_model(
-            migrator_engine, provider_id, tenant_id, name
-        ):
-            gmid = None
-            with migrator_engine.connect() as conn:
-                r = conn.execute(
-                    text(
-                        "SELECT gateway_model_id FROM catalog.model_catalog "
-                        "WHERE model_name = :name AND tenant_id "
-                        "  = CAST(:tid AS uuid)",
-                    ),
-                    {"name": name, "tid": tenant_id},
-                ).mappings().first()
-                gmid = r["gateway_model_id"] if r else None
-            if gmid:
-                litellm.delete_model(gmid)
-                freed.append(name)
-
-    with engine.begin() as conn:
-        conn.execute(
-            text(
-                "UPDATE ops.model_provider_tenants SET enabled = false, "
-                "disabled_at = now() WHERE provider_id = CAST(:pid AS uuid) "
-                "AND tenant_id = CAST(:tid AS uuid)"
-            ),
-            {"pid": provider_id, "tid": tenant_id},
-        )
-        provider_audit.emit(
-            conn,
-            action="provider.tenant_disabled",
-            operator_id=(operator or {}).get("operator_id"),
-            username=(operator or {}).get("username"),
-            payload={"provider_id": provider_id, "tenant_id": tenant_id,
-                     "stale": stale, "gateway_freed": freed},
-        )
-    return {"provider_id": provider_id, "tenant_id": tenant_id,
-            "stale": stale, "gateway_freed": freed}
+        result.update(_public(_provider_row(conn, provider_id)))
+    return result
 
 
 def set_provider_status(
     engine: Engine,
-    migrator_engine: Engine,
     provider_id: str,
     status: str,
     *,
     litellm: LiteLLMClient | None = None,
     operator: dict | None = None,
 ) -> dict:
-    """Suspend/reactivate the provider GLOBALLY. Suspend = every enabled
-    tenant's rows stale + shared gateway routes deleted (fail-closed).
-    Reactivate = status back to active; the next refresh (or enablement)
-    re-materializes the rows."""
+    """Suspend (routes removed, models retired for every organization) or
+    reactivate (immediate sync restores them)."""
     if status not in ("active", "disabled"):
         raise validation_failed("status must be 'active' or 'disabled'.")
     litellm = litellm or get_litellm()
     with engine.begin() as conn:
         row = _provider_row(conn, provider_id)
-        if row["status"] == status:
-            return {"id": provider_id, "status": status, "changed": False}
+    if row["status"] == status:
+        return {"id": provider_id, "status": status, "changed": False}
+    retired: dict = {}
+    if status == "disabled":
+        retired = _retire_all(engine, litellm, provider_id)
+    with engine.begin() as conn:
         conn.execute(
             text(
                 "UPDATE ops.model_providers SET status = :s, "
@@ -832,179 +957,188 @@ def set_provider_status(
             ),
             {"s": status, "pid": provider_id},
         )
-        tenants = enabled_tenant_ids(conn, provider_id)
         provider_audit.emit(
             conn,
             action=(
                 "provider.suspended" if status == "disabled"
                 else "provider.reactivated"
             ),
-            operator_id=(operator or {}).get("operator_id"),
-            username=(operator or {}).get("username"),
-            payload={"provider_id": provider_id, "name": row["name"]},
+            **_operator_ids(operator),
+            payload={"provider_id": provider_id, "name": row["name"],
+                     **retired},
         )
-
-    if status != "disabled":
-        return {"id": provider_id, "status": status, "changed": True}
-
-    stale_total = 0
-    freed: list[str] = []
-    for tenant_id in tenants:
-        with tenant_tx(engine, tenant_id) as conn:
-            n = 0
-            for r in _provider_rows_for_tenant(conn, tenant_id, provider_id):
-                if r["status"] in ("stale", "removed"):
-                    continue
-                conn.execute(
-                    text(
-                        "UPDATE catalog.model_catalog SET status = 'stale', "
-                        "updated_at = now() WHERE id = CAST(:id AS uuid)"
-                    ),
-                    {"id": str(r["id"])},
-                )
-                n += 1
-            stale_total += n
-            audit.emit(
-                conn, tenant_id=tenant_id, actor_role="provider",
-                action="model.provider_disabled",
-                target_type="model_provider", target_id=provider_id,
-                payload={"provider": row["name"], "stale": n,
-                         "reason": "provider_suspended"},
-            )
-    # Global suspend: no consumer remains — drop every shared route.
-    with migrator_engine.connect() as conn:
-        gmids = [
-            (r["model_name"], r["gateway_model_id"])
-            for r in conn.execute(
-                text(
-                    "SELECT DISTINCT model_name, gateway_model_id "
-                    "FROM catalog.model_catalog WHERE source = 'provider' "
-                    "AND provider_id = CAST(:pid AS uuid) "
-                    "AND gateway_model_id IS NOT NULL"
-                ),
-                {"pid": provider_id},
-            ).mappings()
-        ]
-    for name, gmid in gmids:
-        litellm.delete_model(gmid)
-        freed.append(name)
-    return {"id": provider_id, "status": status, "changed": True,
-            "stale": stale_total, "gateway_freed": freed}
-
-
-# ------------------------------------------------- per-tenant refresh leg
-
-
-def enabled_providers_for_tenant(
-    conn: Connection, tenant_id: str
-) -> list[dict]:
-    """Providers enabled for this tenant (readable via the ops tables —
-    no RLS on the provider plane; the enablement row IS the policy)."""
-    rows = conn.execute(
-        text(
-            "SELECT mp.id, mp.name, mp.display_name, mp.base_url, mp.status, "
-            "mp.input_price_cents_per_m, mp.output_price_cents_per_m, "
-            "mp.ciphertext_secret, mp.ciphertext_dek, mp.nonce "
-            "FROM ops.model_providers mp "
-            "JOIN ops.model_provider_tenants mpt "
-            "  ON mpt.provider_id = mp.id "
-            "WHERE mpt.tenant_id = CAST(:tid AS uuid) AND mpt.enabled "
-            "AND mp.status = 'active' ORDER BY mp.name"
-        ),
-        {"tid": tenant_id},
-    ).mappings()
-    return [dict(r) for r in rows]
-
-
-def tenant_provider_leg(
-    conn: Connection,
-    tenant_id: str,
-    *,
-    litellm: LiteLLMClient | None = None,
-    actor_role: str = "system",
-) -> dict:
-    """The per-tenant leg of the global catalog refresh (D-036-05): sync
-    THIS tenant's rows for every enabled provider, on the caller's
-    tenant-scoped connection (the job's conn — same contract as the byok
-    leg). Real fetches; a broken upstream is reported per provider and
-    never blocks the rest (same containment as refresh_tenant). Gateway
-    routes are NOT deleted here — they are shared across tenants; the
-    provider-side refresh/disable owns that lifecycle (spec 036 §2)."""
-    litellm = litellm or get_litellm()
-    result: dict = {}
-    for row in enabled_providers_for_tenant(conn, tenant_id):
-        provider_id = str(row["id"])
-        try:
-            api_key = _decrypt_key(row)
-            upstream_ids = fetch_upstream_models(row["base_url"], api_key)
-            registered: dict[str, str] = {
-                name: gmid for name, gmid in litellm.db_model_ids().items()
-                if name.startswith(f"prov:{provider_id}:")
-            }
-            _register_gateway_models(
-                litellm, row, api_key, upstream_ids, registered
-            )
-            result[row["name"]] = _sync_tenant_rows(
-                conn, tenant_id=tenant_id, provider_row=row,
-                upstream_ids=upstream_ids, registered=registered,
-                actor_role=actor_role,
-            )
-        except Exception as exc:  # noqa: BLE001 - containment per provider
-            result[row["name"]] = {
-                "provider_id": provider_id,
-                "error": f"{type(exc).__name__}: {exc}",
-            }
+    result: dict[str, Any] = {"id": provider_id, "status": status,
+                              "changed": True, **retired}
+    if status == "active":
+        result["sync"] = sync_provider(
+            engine, provider_id, litellm=litellm, trigger="reactivate",
+            operator=operator,
+        )
     return result
 
 
-# ----------------------------------------------------- test connection (043)
-
-def test_provider_connection(
+def delete_provider(
     engine: Engine,
+    migrator_engine: Engine,
     provider_id: str,
+    *,
+    confirm: str | None,
+    litellm: LiteLLMClient | None = None,
+    operator: dict | None = None,
 ) -> dict:
-    """REAL GET {base_url}/models with timer — never raises on upstream
-    errors (returns ``{ok: false, error: ...}`` so the UI can show the
-    message without a 5xx toast). The key is decrypted in memory, per use,
-    and NEVER appears in the response (D-043-01)."""
+    """Delete a provider (typed confirmation). Its routes go first, its
+    models are retired for every organization and their rows are KEPT
+    (``provider_id`` → NULL): approvals and usage history survive, and a
+    provider registered again later adopts them."""
+    litellm = litellm or get_litellm()
     with engine.begin() as conn:
-        row = _load_provider_with_key(conn, provider_id)
-    api_key = _decrypt_key(row)
-    url = models_url(row["base_url"])
-    t0 = time.monotonic()
-    try:
-        resp = httpx.get(
-            url,
-            headers={"Authorization": f"Bearer {api_key}"},
-            timeout=20.0,
+        row = _provider_row(conn, provider_id)
+    if (confirm or "").strip() != row["name"]:
+        raise validation_failed(
+            f"Type the provider name ('{row['name']}') to confirm the deletion."
         )
-    except httpx.HTTPError as exc:
-        latency = int((time.monotonic() - t0) * 1000)
-        return {"ok": False, "error": f"Connection failed: {exc}", "latency_ms": latency}
-    latency = int((time.monotonic() - t0) * 1000)
-    if resp.status_code != 200:
-        return {
-            "ok": False,
-            "error": f"HTTP {resp.status_code}: {resp.text[:300]}",
-            "latency_ms": latency,
-        }
-    try:
-        data = resp.json()
-        model_ids = sorted(
-            m.get("id", "") for m in data.get("data", [])
-            if m.get("id")
+    with migrator_engine.connect() as conn:
+        legacy = conn.execute(
+            text(
+                "SELECT count(*) FROM catalog.model_catalog "
+                "WHERE source = 'provider' AND provider_id = CAST(:pid AS uuid)"
+            ),
+            {"pid": provider_id},
+        ).scalar_one()
+    if legacy:
+        raise conflict(
+            "This provider still has per-organization models from before "
+            "spec 048; suspend it instead of deleting it."
         )
-    except Exception:
-        model_ids = []
+    retired = _retire_all(engine, litellm, provider_id)
+    with engine.begin() as conn:
+        conn.execute(
+            text("DELETE FROM ops.model_providers WHERE id = CAST(:pid AS uuid)"),
+            {"pid": provider_id},
+        )
+        provider_audit.emit(
+            conn,
+            action="provider.deleted",
+            **_operator_ids(operator),
+            payload={"provider_id": provider_id, "name": row["name"],
+                     **retired},
+        )
+    return {"id": provider_id, "name": row["name"], "deleted": True, **retired}
+
+
+# ------------------------------------------------------------------- reads
+
+
+def list_providers(engine: Engine, migrator_engine: Engine) -> dict:
+    """Every provider with its model counts and how many organizations
+    approved its models (a cross-tenant read: ``model_access`` lives under
+    RLS, so it runs on the migrator connection, D-CP-10). No key material."""
+    with migrator_engine.connect() as conn:
+        rows = conn.execute(
+            text(
+                f"SELECT {', '.join('mp.' + c.strip() for c in _PUBLIC_COLUMNS.split(','))}, "
+                "(SELECT count(*) FROM catalog.model_catalog mc "
+                "  WHERE mc.provider_id = mp.id AND mc.source = 'central' "
+                "  AND mc.status = 'available') AS available_models, "
+                "(SELECT count(*) FROM catalog.model_catalog mc "
+                "  WHERE mc.provider_id = mp.id AND mc.source = 'central' "
+                "  AND mc.status <> 'available') AS retired_models, "
+                "(SELECT count(DISTINCT ma.tenant_id) FROM model_access ma "
+                "  JOIN catalog.model_catalog mc ON mc.id = ma.model_id "
+                "  WHERE mc.provider_id = mp.id AND ma.level = 'org' "
+                "  AND ma.status = 'approved') AS organizations "
+                "FROM ops.model_providers mp ORDER BY mp.created_at"
+            )
+        ).mappings().all()
     return {
-        "ok": True,
-        "models": model_ids,
-        "count": len(model_ids),
-        "latency_ms": latency,
+        "providers": [
+            {
+                **_public(dict(r)),
+                "available_models": int(r["available_models"]),
+                "retired_models": int(r["retired_models"]),
+                "organizations": int(r["organizations"]),
+            }
+            for r in rows
+        ],
+        "ai_credits": credits.equivalences(),
+        "price_sources": price_catalog.status(engine),
     }
 
 
+def get_provider(engine: Engine, migrator_engine: Engine,
+                 provider_id: str) -> dict:
+    """Detail: the provider (no key) + its models with status, price per
+    million (USD cents; the console adds AI Credits) and approvals."""
+    with engine.begin() as conn:
+        row = _provider_row(conn, provider_id)
+    with migrator_engine.connect() as conn:
+        models = conn.execute(
+            text(
+                "SELECT mc.model_name, mc.upstream_model_id, mc.display_name, "
+                "mc.status, mc.input_price_cents_per_m, "
+                "mc.output_price_cents_per_m, mc.cache_read_price_cents_per_m, "
+                "mc.context_tokens, mc.last_seen_at, mc.price_source, "
+                "(mc.gateway_model_id IS NOT NULL) AS routed, "
+                "(SELECT count(DISTINCT ma.tenant_id) FROM model_access ma "
+                "  WHERE ma.model_id = mc.id AND ma.level = 'org' "
+                "  AND ma.status = 'approved') AS organizations "
+                "FROM catalog.model_catalog mc "
+                "WHERE mc.source = 'central' AND mc.provider_id = CAST(:pid AS uuid) "
+                "ORDER BY (mc.status = 'available') DESC, mc.model_name"
+            ),
+            {"pid": provider_id},
+        ).mappings().all()
+    return {
+        **_public(row),
+        "models": [
+            {
+                "model_name": m["model_name"],
+                "upstream_model_id": m["upstream_model_id"] or m["model_name"],
+                "display_name": m["display_name"],
+                "status": m["status"],
+                "input_price_cents_per_m": _num(m["input_price_cents_per_m"]),
+                "output_price_cents_per_m": _num(m["output_price_cents_per_m"]),
+                "cache_read_price_cents_per_m": _num(
+                    m["cache_read_price_cents_per_m"]),
+                "context_tokens": m["context_tokens"],
+                "last_seen_at": _iso(m["last_seen_at"]),
+                "routed": bool(m["routed"]),
+                "organizations": int(m["organizations"]),
+                "price_source": m["price_source"],
+            }
+            for m in models
+        ],
+        "ai_credits": credits.equivalences(),
+        "price_sources": price_catalog.status(engine),
+    }
+
+
+def platform_catalog_status(conn: Connection) -> dict:
+    """What an organization learns about the platform catalog when it
+    refreshes its own: how many platform models are available and when the
+    platform last synced them (no provider details)."""
+    available = conn.execute(
+        text(
+            "SELECT count(*) FROM catalog.model_catalog "
+            "WHERE source = 'central' AND status = 'available'"
+        )
+    ).scalar_one()
+    last = conn.execute(
+        text(
+            "SELECT max(last_synced_at) FROM ops.model_providers "
+            "WHERE status = 'active'"
+        )
+    ).scalar()
+    return {"scope": "platform", "available": int(available),
+            "last_synced_at": _iso(last), "automatic": True}
+
+
+def legacy_enablement_gone() -> None:
+    raise gone(LEGACY_ENABLEMENT_GONE)
+
+
 # ------------------------------------------------- BYOK gating per tenant (043)
+
 
 def list_byok_policy(migrator_engine: Engine) -> list[dict]:
     """All tenants with their BYOK flag (cross-tenant migrator read).
@@ -1068,8 +1202,7 @@ def set_byok_policy(
         provider_audit.emit(
             conn,
             action="provider.byok_policy_set",
-            operator_id=(operator or {}).get("operator_id"),
-            username=(operator or {}).get("username"),
+            **_operator_ids(operator),
             payload={
                 "tenant_id": tenant_id,
                 "slug": row["slug"],

@@ -342,6 +342,21 @@ def effective_models_for_user(
         # restrictive value the upsert accepts) — never "no restriction".
         effective &= set(allowed_by_policy)
 
+    # Spec 018 §5 + 048 (D-048-04): a platform (central) model is effective
+    # only while its catalog row is available. A retired model keeps its
+    # approvals as history but grants nothing — its gateway route is gone
+    # (fail-closed; it comes back by itself if the provider lists it again).
+    if effective:
+        retired = conn.execute(
+            text(
+                "SELECT model_name FROM catalog.model_catalog "
+                "WHERE source = 'central' AND status <> 'available' "
+                "AND model_name = ANY(:names)"
+            ),
+            {"names": sorted(effective)},
+        ).scalars().all()
+        effective -= set(retired)
+
     # Spec 032 (D-032-04): composite connection ∧ approval gate for byok.
     if effective:
         tokens = set(policy.get("allowed_connections") or [])
@@ -511,6 +526,9 @@ def access_overview(
         # Spec 043 (D-043-03): total hiding — BYOK disabled ⇒ no byok rows
         if not byok_allowed and r["source"] == "byok":
             continue
+        # Spec 048: a platform (central) model names its provider's label
+        # only — the endpoint and the provider record stay provider-side.
+        platform = r["source"] == "central"
         # Spec 047 (D-047-07): what the organization pays (margin included).
         price = lambda key: spend_service.billed_catalog_price(  # noqa: E731
             r[key], r["source"], margin_bps)
@@ -530,11 +548,14 @@ def access_overview(
             ),
             "connection_name": r["connection_name"],
             "connection_status": r["connection_status"],
-            "provider_id": str(r["provider_id"]) if r["provider_id"] else None,
-            "provider_source_name": r["provider_source_name"],
+            "provider_id": (
+                str(r["provider_id"]) if r["provider_id"] and not platform
+                else None
+            ),
+            "provider_source_name": None if platform else r["provider_source_name"],
             "provider_display_name": r["provider_display_name"],
-            "provider_base_url": r["provider_base_url"],
-            "provider_status": r["provider_status"],
+            "provider_base_url": None if platform else r["provider_base_url"],
+            "provider_status": None if platform else r["provider_status"],
             "last_seen_at": (
                 r["last_seen_at"].isoformat() if r["last_seen_at"] else None
             ),

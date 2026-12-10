@@ -7,7 +7,8 @@
  */
 import Link from "next/link";
 import type { TenantListItem } from "@/lib/types";
-import { dateTime, usagePct } from "@/lib/format";
+import { usagePct } from "@/lib/format";
+import { LocalDateTime } from "@/components/local-time";
 import { DualAmount } from "@/components/dual-amount";
 import {
   Badge,
@@ -102,7 +103,7 @@ export function TenantsTable({ tenants }: { tenants: TenantListItem[] }) {
                   </div>
                 </Td>
                 <Td className="whitespace-nowrap text-xs text-muted">
-                  {dateTime(t.created_at)}
+                  <LocalDateTime iso={t.created_at} />
                 </Td>
                 <Td>
                   <Link

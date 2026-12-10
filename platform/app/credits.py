@@ -10,9 +10,10 @@ the BILLED amount (after the tenant margin; BYOK has none):
 The boundary is the server (D-047-03): every JSON response to a TENANT
 principal goes through :func:`tenant_view` (middleware in ``main.py``) —
 ``*_cents`` keys become ``*_credits``, ``*_usd`` keys become ``*_credits`` (or
-disappear when the cents twin exists), and the provider's base cost and
-margin are removed. Provider routes are never converted: the provider sees
-USD and the equivalences.
+disappear when the cents twin exists), and the provider's base cost, margin
+and token consumption counters (spec 048, D-048-08) are removed. Provider
+routes are never converted: the provider sees USD, tokens and the
+equivalences.
 """
 from __future__ import annotations
 
@@ -33,6 +34,14 @@ UNIT = "AI Credits"
 _CREDIT_QUANTUM = Decimal("0.0001")
 # Keys that only the provider may see: its base cost and its margin.
 _PROVIDER_ONLY = re.compile(r"^cost_base(_|$)|(^|_)margin(_bps)?$")
+# Spec 048 (D-048-08): token consumption counters are provider-only too — an
+# organization reads requests and AI Credits. A model's CAPACITY
+# (context_tokens, max_output_tokens, max_tokens) is not consumption and stays.
+_CONSUMPTION_TOKENS = frozenset({
+    "tokens_in", "tokens_out", "total_tokens", "prompt_tokens",
+    "completion_tokens", "input_tokens", "output_tokens", "cached_tokens",
+    "reasoning_tokens",
+})
 _CENTS = "_cents"
 
 
@@ -120,7 +129,7 @@ def tenant_view(value: Any) -> Any:
         if not isinstance(key, str):
             out[key] = tenant_view(item)
             continue
-        if _PROVIDER_ONLY.search(key):
+        if _PROVIDER_ONLY.search(key) or key in _CONSUMPTION_TOKENS:
             continue
         if _CENTS in key:
             out[key.replace(_CENTS, "_credits")] = _convert_amount(item, credits_from_cents)

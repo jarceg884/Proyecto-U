@@ -122,17 +122,25 @@ class Settings(BaseSettings):
     agent_profiles_dir: str = "/opt/trust-agent/agent-profiles"
     # LITELLM_MASTER_KEY: required for /key/* and /spend/* admin routes.
     litellm_master_key: str = ""
-    # Spec 032: periodic model-catalog refresh window (hours) for tenants
-    # with active llm connections (jobs-worker enqueues idempotently).
-    catalog_refresh_hours: float = 6.0
-    # Spec 018 §5 (D-018-07): live upstream MaaS endpoint + provider key —
-    # the AUTHORITATIVE source for the SET of central models. The central
-    # catalog refresh reconciles against GET {endpoint}/models: models the
-    # upstream no longer serves go stale; new deployments are added with
-    # NULL pricing (unknown until a doc-stamped migration) and registered
-    # in the gateway. The key is used in-memory per call, never logged,
-    # never in responses nor audit payloads. Empty => the refresh degrades
-    # to the gateway-routing check only (never fail-open).
+    # Spec 032 + 048 (D-048-05): how often (hours) the platform providers'
+    # model lists are re-synced and BYOK connections refreshed (jobs-worker).
+    catalog_refresh_hours: float = 1.0
+    # Spec 048 (D-048-11): native price sources — the prices each vendor
+    # publishes, fetched every ``price_refresh_hours`` (and on demand from the
+    # Provider Console). An empty URL disables that source (bundled prices).
+    price_refresh_hours: float = 24.0
+    price_source_huawei_url: str = (
+        "https://support.huaweicloud.com/intl/en-us/price-maas/price-maas-0002.html"
+    )
+    price_source_litellm_url: str = (
+        "https://raw.githubusercontent.com/BerriAI/litellm/main/"
+        "model_prices_and_context_window.json"
+    )
+    # Spec 048 (D-048-06): ONLY the input of the one-time bootstrap
+    # (python -m app.models.platform_bootstrap) that registers the MaaS of an
+    # existing install as a Model Provider. From then on the endpoint and key
+    # are managed in the Provider Console (envelope-encrypted in
+    # ops.model_providers); leave these empty afterwards.
     maas_endpoint: str = ""
     maas_api_key: str = ""
 

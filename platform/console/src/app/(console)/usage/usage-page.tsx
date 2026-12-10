@@ -6,6 +6,12 @@
  * GET /api/usage/requests — drill-down paginado por request). Nada
  * simulado: cada cifra viene del spend_ledger del control plane.
  *
+ * Spec 048: la organización ve solicitudes y AI Credits, nunca tokens (el
+ * API los quita de toda respuesta a la organización, D-048-08), y un intento
+ * rechazado por el gateway — sin modelo, sin tokens, sin costo — no es
+ * consumo: el API lo excluye (D-048-09), así que aquí no hay fila, chip ni
+ * filtro para requests "sin modelo".
+ *
  * - Período seleccionable: Today / Last 7 days / Last 30 days / Custom.
  * - Filtros por modelo (los observados en la ventana) y modo
  *   (All / Central / BYOK).
@@ -15,7 +21,7 @@
  * - Auto-refresco en vivo (spec 042 REQ-PE-007/AC-007-2, momento A1):
  *   summary, drill-down y presencia se re-fetchean cada 15 s EN SILENCIO
  *   (patrón de la franja de presencia de Devices, spec 027) — el admin ve
- *   los tokens subir sin F5 ni clic, con badge "· live". Pausado con la
+ *   los créditos subir sin F5 ni clic, con badge "· live". Pausado con la
  *   pestaña oculta (document.hidden); al volver, refresco inmediato.
  * - Export CSV por usuario y por request (GET /api/usage/export —
  *   auditado server-side como usage.exported).
@@ -186,11 +192,14 @@ export function UsagePage() {
     return map;
   }, [presence.data]);
 
-  // Modelos observados en la ventana (opciones del filtro).
+  // Modelos observados en la ventana (opciones del filtro). Nunca una
+  // opción vacía: un request sin modelo no es consumo (spec 048 D-048-09).
   const observedModels = useMemo(() => {
     const names = new Set<string>();
     for (const u of summary.data?.users ?? []) {
-      for (const m of u.models) names.add(m.model_name);
+      for (const m of u.models) {
+        if (m.model_name) names.add(m.model_name);
+      }
     }
     return Array.from(names).sort();
   }, [summary.data]);
@@ -264,7 +273,7 @@ export function UsagePage() {
                     : "Usage"}
                 </span>
                 <span className="text-[11px] text-faint">
-                  · {liveStale ? "stale" : "live"}
+                  · {liveStale ? "not updating" : "live"}
                 </span>
               </div>
               <Button
@@ -366,24 +375,16 @@ export function UsagePage() {
             </label>
           </div>
 
-          {/* Totales de la ventana */}
+          {/* Totales de la ventana: solicitudes y AI Credits (spec 048:
+              la organización no ve tokens). */}
           {totals ? (
-            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+            <div className="grid grid-cols-2 gap-3">
               <div className="rounded-lg border border-border-subtle p-3">
                 <p className="text-[10px] font-semibold uppercase tracking-wider text-faint">
                   Requests
                 </p>
                 <p className="text-lg font-semibold text-foreground">
                   {totals.requests.toLocaleString()}
-                </p>
-              </div>
-              <div className="rounded-lg border border-border-subtle p-3">
-                <p className="text-[10px] font-semibold uppercase tracking-wider text-faint">
-                  Tokens in / out
-                </p>
-                <p className="text-lg font-semibold text-foreground">
-                  {totals.tokens_in.toLocaleString()} /{" "}
-                  {totals.tokens_out.toLocaleString()}
                 </p>
               </div>
               <div className="rounded-lg border border-border-subtle p-3">
@@ -417,8 +418,6 @@ export function UsagePage() {
                   <Th>User</Th>
                   <Th>Department</Th>
                   <Th className="text-right">Requests</Th>
-                  <Th className="text-right">Tokens in</Th>
-                  <Th className="text-right">Tokens out</Th>
                   <Th className="text-right">AI Credits</Th>
                   <Th>Models</Th>
                   <Th />
@@ -447,14 +446,12 @@ export function UsagePage() {
                       </Td>
                       <Td>{u.department_name ?? "—"}</Td>
                       <Td className="text-right">{u.requests.toLocaleString()}</Td>
-                      <Td className="text-right">{u.tokens_in.toLocaleString()}</Td>
-                      <Td className="text-right">{u.tokens_out.toLocaleString()}</Td>
                       <Td className="text-right font-medium">
                         {creditsNumber(u.cost_billed_credits)}
                       </Td>
                       <Td>
                         <span className="flex flex-wrap gap-1">
-                          {u.models.map((m) => (
+                          {u.models.filter((m) => m.model_name).map((m) => (
                             <Badge
                               key={`${m.model_name}-${m.mode}`}
                               tone={m.mode === "byok" ? "accent" : "neutral"}
@@ -495,7 +492,7 @@ export function UsagePage() {
         width="max-w-3xl"
       >
         {drill.loading ? (
-          <TableSkeleton rows={5} cols={5} />
+          <TableSkeleton rows={5} cols={4} />
         ) : drill.error && !drill.data ? (
           <ErrorState
             error={drill.error}
@@ -515,8 +512,6 @@ export function UsagePage() {
                   <Th>Timestamp</Th>
                   <Th>Model</Th>
                   <Th>Mode</Th>
-                  <Th className="text-right">Tokens in</Th>
-                  <Th className="text-right">Tokens out</Th>
                   <Th className="text-right">AI Credits</Th>
                 </tr>
               </thead>
@@ -526,14 +521,12 @@ export function UsagePage() {
                     <Td className="whitespace-nowrap">
                       {new Date(r.occurred_at).toLocaleString()}
                     </Td>
-                    <Td>{r.model_name}</Td>
+                    <Td>{r.model_name || "—"}</Td>
                     <Td>
                       <Badge tone={r.mode === "byok" ? "accent" : "neutral"}>
                         {r.mode}
                       </Badge>
                     </Td>
-                    <Td className="text-right">{r.tokens_in.toLocaleString()}</Td>
-                    <Td className="text-right">{r.tokens_out.toLocaleString()}</Td>
                     <Td className="text-right font-medium">
                       {creditsNumber(r.cost_billed_credits)}
                     </Td>

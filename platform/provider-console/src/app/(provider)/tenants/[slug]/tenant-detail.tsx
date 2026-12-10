@@ -5,7 +5,8 @@
  * - estado canónico + counts + presupuesto/gasto (datos reales),
  * - healthcheck en vivo (GET /api/admin/tenants/{slug}/healthcheck),
  * - suspend/reactivate con ConfirmDialog (transaccional + auditado),
- * - link a la Admin Console del tenant (D-PC-07).
+ * - link a la Admin Console del tenant (D-PC-07),
+ * - uso por modelo con tokens, costo base y facturado (spec 048, D-048-08).
  *
  * CORRECCIÓN MILLER (t_360a752e, 2026-10-26): el "Hermes download link"
  * fue REMOVIDO de aquí — el proveedor solo crea/gestiona tenants; el link
@@ -21,10 +22,12 @@ import type {
   TenantListItem,
   TenantState,
   TenantStatusResponse,
+  TenantUsageResponse,
 } from "@/lib/types";
-import { adminConsoleLoginUrl } from "@/lib/config";
-import { centsToCredits, credits, usd, usdToCredits, dateTime, usagePct } from "@/lib/format";
+import { centsToCredits, credits, usd, usdToCredits, usagePct } from "@/lib/format";
+import { LocalDateTime } from "@/components/local-time";
 import { DualAmount } from "@/components/dual-amount";
+import { TenantUsage } from "./tenant-usage";
 import {
   Badge,
   Button,
@@ -44,10 +47,18 @@ import {
 export function TenantDetail({
   tenant,
   creditsPerUsd,
+  usage,
+  usageError,
+  adminUrl,
 }: {
   tenant: TenantListItem;
   /** Spec 047: platform rate, to show what the organization sees. */
   creditsPerUsd: number | null;
+  /** Spec 048: this month's consumption per model (provider-only view). */
+  usage: TenantUsageResponse | null;
+  usageError: { status: number; reason: string; message: string } | null;
+  /** Admin Console login of the tenant, resolved on the server (runtime config). */
+  adminUrl: string;
 }) {
   const { push } = useToast();
   const router = useRouter();
@@ -200,7 +211,6 @@ export function TenantDetail({
   }
 
   const pct = usagePct(tenant.spent_cents_period, orgBudgetCents);
-  const adminUrl = adminConsoleLoginUrl(tenant.slug);
   // Spec 047 (D-047-09): the provider reads budget, consumption and what is left in USD AND in the
   // AI Credits the organization sees. Over budget is shown as such (the organization reads 0).
   const remainingCents = orgBudgetCents - tenant.spent_cents_period;
@@ -309,7 +319,9 @@ export function TenantDetail({
                 <dt className="text-xs uppercase tracking-wider text-faint">
                   Created
                 </dt>
-                <dd className="mt-1 text-xs">{dateTime(tenant.created_at)}</dd>
+                <dd className="mt-1 text-xs">
+                  <LocalDateTime iso={tenant.created_at} />
+                </dd>
               </div>
               <div>
                 <dt className="text-xs uppercase tracking-wider text-faint">Users</dt>
@@ -364,6 +376,15 @@ export function TenantDetail({
             </div>
           </CardBody>
         </Card>
+
+        {/* Uso por modelo (spec 048): tokens + USD + AI Credits, solo el proveedor */}
+        <TenantUsage
+          slug={tenant.slug}
+          initialUsage={usage}
+          initialError={usageError}
+          creditsPerUsd={creditsPerUsd}
+          className="lg:col-span-3"
+        />
 
         {/* Activación (spec 026 REQ-SS-006): solo tenants pending_activation */}
         {status === "pending_activation" ? (

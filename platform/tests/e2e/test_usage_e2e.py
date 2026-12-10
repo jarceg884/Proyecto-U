@@ -26,6 +26,8 @@ from conftest import (
     MIGRATOR_DB_URL, TENANT_A, USER_BOB, USER_CAROL, bearer_headers, mint,
 )
 
+PROVIDER = {"Authorization": "Bearer test-provider-token"}
+
 QWEN = "glm-5.2"
 DEEPSEEK = "deepseek-v4-flash"
 
@@ -171,7 +173,10 @@ def test_usage_e2e_two_users_two_models(
     n, billed, tin, tout = _ledger_sum_for_user(admin_conn, USER_CAROL)
     assert carol["requests"] == n
     assert carol["cost_billed_credits"] == float(billed)
-    assert carol["tokens_in"] == tin and carol["tokens_out"] == tout
+    # Spec 048 (D-048-08): token counts belong to the provider — the
+    # organization never receives them (they reconcile in step 5b).
+    assert "tokens_in" not in carol and "tokens_out" not in carol
+    assert tin > 0 and tout > 0
     assert carol["cost_billed_credits"] >= 2 * per_call_qwen_f
 
     n, billed, tin, tout = _ledger_sum_for_user(admin_conn, USER_BOB)
@@ -195,8 +200,7 @@ def test_usage_e2e_two_users_two_models(
         assert row["cost_billed_credits"] == per_call_qwen_f  # byok: no margin
         # Spec 047: the provider's base cost never reaches the organization.
         assert "cost_base_cents" not in row and "cost_base_credits" not in row
-        assert row["tokens_in"] == litellm_fake.TOKENS_IN
-        assert row["tokens_out"] == litellm_fake.TOKENS_OUT
+        assert "tokens_in" not in row and "tokens_out" not in row
         assert row["occurred_at"].startswith(
             datetime.now(timezone.utc).date().isoformat()
         )
@@ -210,6 +214,24 @@ def test_usage_e2e_two_users_two_models(
     assert bob_row["model_name"] == DEEPSEEK
     assert bob_row["mode"] == "central"
     assert bob_row["cost_billed_credits"] == per_call_deepseek_f
+
+    # --- 5b. Spec 048 (D-048-08): the PROVIDER reads the tokens per model,
+    # reconciled with the ledger.
+    resp = client.get("/api/admin/tenants/tenant-a/usage?period=today",
+                      headers=PROVIDER)
+    assert resp.status_code == 200, resp.text
+    by_model = {(m["model_name"], m["mode"]): m for m in resp.json()["models"]}
+    with admin_conn.cursor() as cur:
+        cur.execute(
+            "SELECT COALESCE(SUM(tokens_in), 0), COALESCE(SUM(tokens_out), 0) "
+            "FROM spend_ledger WHERE tenant_id = %s AND model_name = %s "
+            "AND mode = 'byok' AND occurred_at::date = CURRENT_DATE",
+            (TENANT_A, QWEN),
+        )
+        qwen_in, qwen_out = cur.fetchone()
+    qwen = by_model[(QWEN, "byok")]
+    assert qwen["tokens_in"] == qwen_in >= 2 * litellm_fake.TOKENS_IN
+    assert qwen["tokens_out"] == qwen_out >= 2 * litellm_fake.TOKENS_OUT
 
     # --- 6. Export CSV por request contiene las invocaciones reales,
     # y queda auditado (usage.exported).

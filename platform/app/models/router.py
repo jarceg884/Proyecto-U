@@ -6,7 +6,9 @@ from sqlalchemy.engine import Connection
 
 from ..auth.rbac import dept_scope
 from ..auth.service import Principal, get_principal, get_tx, require_mfa
-from ..errors import not_found, optional_uuid, permission_denied, require_uuid
+from ..errors import (
+    gone, not_found, optional_uuid, permission_denied, require_uuid,
+)
 from . import access, keys
 
 router = APIRouter(prefix="/api/models", dependencies=[Depends(require_mfa)])
@@ -52,7 +54,7 @@ def list_models(conn: Connection = Depends(get_tx)):
 # --- Catalog refresh (spec 032, D-032-03) -------------------------------------
 
 class RefreshBody(BaseModel):
-    connection_id: str | None = None  # None = global (central + all llm)
+    connection_id: str | None = None  # None = every llm connection
 
 
 @router.post("/catalog/refresh")
@@ -61,12 +63,14 @@ def refresh_catalog(
     principal: Principal = Depends(get_principal),
     conn: Connection = Depends(get_tx),
 ):
-    """Refresh the model catalog from the connected APIs (real fetch).
+    """Refresh the organization's BYOK models from its connected APIs (real
+    fetch).
 
-    Without connection_id: central gateway sync + every active llm
-    connection. With connection_id: only that connection. Audits
-    model.catalog_refreshed; the connection key never leaves the vault
-    decrypt path (in memory, per use).
+    Without connection_id: every active llm connection of the tenant, plus
+    the status of the platform catalog (spec 048: the platform syncs its
+    providers' models automatically, for every organization). With
+    connection_id: only that connection. Audits model.catalog_refreshed; the
+    connection key never leaves the vault decrypt path (in memory, per use).
     """
     if "connections.manage" not in principal.permissions:
         raise permission_denied("Missing permission: connections.manage")
@@ -288,10 +292,14 @@ def model_cost_map():
 def sync_pricing(
     principal: Principal = Depends(get_principal),
 ):
-    """Fuerza el reload inmediato del cost map en el proxy real (en vez de
-    esperar el schedule) — botón "Actualizar precios" del admin."""
+    """Spec 048 (D-048-11): retired for organizations. Platform prices come
+    from what each vendor publishes and refresh on their own (every
+    ``price_refresh_hours``, plus "Refresh prices" in the Provider Console);
+    an organization never triggers a platform-wide price sync. 410 so an old
+    console says why instead of silently reloading the gateway."""
     if "models.approve" not in principal.permissions:
         raise permission_denied("Missing permission: models.approve")
-    from . import huawei_pricing
-
-    return huawei_pricing.sync_now()
+    raise gone(
+        "Model prices are managed by the platform and refresh automatically "
+        "from the vendors' published prices."
+    )
