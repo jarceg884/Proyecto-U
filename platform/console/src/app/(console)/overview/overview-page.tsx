@@ -30,6 +30,7 @@ import {
 } from "@/components/ui";
 import { IconBudgets, IconPlus, IconRefresh } from "@/components/icons";
 import { StructureWizard } from "@/components/structure-wizard";
+import { PlanCard } from "@/components/plan-card";
 import { useState } from "react";
 
 export function OverviewPage() {
@@ -79,6 +80,8 @@ export function OverviewPage() {
 
   return (
     <div className="space-y-6">
+      {/* Spec 050: the organization's plan (no prices), when it has one. */}
+      <PlanCard />
       {/* KPIs del presupuesto org */}
       <div className="grid gap-4 sm:grid-cols-3">
         <Card>

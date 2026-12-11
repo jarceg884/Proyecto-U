@@ -79,11 +79,16 @@ async function handle(
   const resCt = res.headers.get("content-type");
   if (resCt) outHeaders.set("Content-Type", resCt);
   outHeaders.set("Cache-Control", "no-store");
-  return new NextResponse(await res.arrayBuffer(), {
-    status: res.status,
-    headers: outHeaders,
-  });
+  // Statuses that MUST NOT carry a body: the NextResponse constructor throws
+  // on a 204 with one (even empty), which surfaced as HTTP 500 on the first
+  // 204 endpoint of the provider plane (spec 050: DELETE /api/admin/plans/{id},
+  // DELETE /api/admin/tenants/{slug}/subscription). Same fix as the Admin
+  // Console proxy (spec 017).
+  const outBody = NO_BODY_STATUS.has(res.status) ? null : await res.arrayBuffer();
+  return new NextResponse(outBody, { status: res.status, headers: outHeaders });
 }
+
+const NO_BODY_STATUS = new Set([204, 304]);
 
 export const GET = handle;
 export const POST = handle;

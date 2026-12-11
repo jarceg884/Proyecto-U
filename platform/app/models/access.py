@@ -483,7 +483,8 @@ def access_overview(
             "SELECT mc.model_name, mc.display_name, mc.provider, "
             "mc.context_tokens, mc.max_output_tokens, "
             "mc.input_price_cents_per_m, mc.output_price_cents_per_m, "
-            "mc.cache_read_price_cents_per_m, "
+            "mc.cache_read_price_cents_per_m, mc.cache_write_price_cents_per_m, "
+            "mc.price_schedule, "
             "mc.status AS catalog_status, mc.source, mc.connection_id, "
             "mc.provider_id, mp.name AS provider_source_name, "
             "mp.display_name AS provider_display_name, "
@@ -541,6 +542,10 @@ def access_overview(
             "input_price_cents_per_m": price("input_price_cents_per_m"),
             "output_price_cents_per_m": price("output_price_cents_per_m"),
             "cache_read_price_cents_per_m": price("cache_read_price_cents_per_m"),
+            "cache_write_price_cents_per_m": price("cache_write_price_cents_per_m"),
+            # Spec 049 (D-049-05): periods/tiers, margin included.
+            "price_schedule": spend_service.billed_schedule(
+                r["price_schedule"], r["source"], margin_bps),
             "catalog_status": r["catalog_status"],
             "source": r["source"],
             "connection_id": (

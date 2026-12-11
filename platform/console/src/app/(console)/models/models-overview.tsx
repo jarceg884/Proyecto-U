@@ -14,10 +14,15 @@
  * Los modelos retirados (status ≠ available) se ocultan por defecto y se
  * muestran en gris con "Show retired"; el estado crudo nunca se muestra.
  * Todo precio va en AI Credits por millón de tokens (spec 047).
+ * Spec 049: cache read y cache write (D-049-04) y, si el vendor cobra por
+ * franja horaria o por tramo de contexto, el desglose de `price_schedule`
+ * (D-049-05) con la hora del vendor, la hora local y la franja vigente —
+ * calculadas solo en el navegador (price-schedule.tsx).
  */
-import { useState } from "react";
+import { Fragment, useState } from "react";
 import { api, ApiError } from "@/lib/api-client";
 import { creditsNumber } from "@/lib/format";
+import type { ModelPricingExtras } from "@/lib/types";
 import { useApi } from "@/hooks/use-api";
 import {
   Badge,
@@ -46,8 +51,16 @@ import {
   uniqueProviderLabels,
   useModelsChanged,
 } from "./models-page";
+import {
+  PriceScheduleRow,
+  PriceScheduleToggle,
+  priceScheduleOf,
+  useExpandedRows,
+} from "./price-schedule";
 
-interface ModelRow {
+/** GET /api/models row. Spec 049 adds cache write + the price schedule
+ *  (optional: an older API omits them). */
+interface ModelRow extends ModelPricingExtras {
   model_name: string;
   display_name: string;
   provider: string;
@@ -123,7 +136,10 @@ export function ModelsOverviewPage() {
   const access = useApi<{ byok_allowed: boolean }>("/api/models/access");
   const connections = useApi<ConnectionList>("/api/vault/connections");
   const { push } = useToast();
-  const byokAllowed = access.data?.byok_allowed ?? true;
+  // Spec 050 (D-050-01): BYOK is off unless the API says otherwise — also
+  // while loading; a BYOK-off organization sees no BYOK control or wording
+  // (D-043-03).
+  const byokAllowed = access.data?.byok_allowed === true;
   const [providerOpen, setProviderOpen] = useState(false);
   const [providerKind, setProviderKind] = useState("openai");
   const [providerName, setProviderName] = useState("");
@@ -133,6 +149,8 @@ export function ModelsOverviewPage() {
   // Refresco BYOK en curso: "all" (todas las conexiones) o el id de una.
   const [refreshing, setRefreshing] = useState<string | null>(null);
   const [showRetired, setShowRetired] = useState(false);
+  // Spec 049: filas con el desglose de precios abierto.
+  const schedules = useExpandedRows();
 
   // Model access (models-page) avisa al refrescar una conexión, y esta
   // tarjeta a ella al añadir o refrescar: las dos se re-sincronizan.
@@ -154,7 +172,10 @@ export function ModelsOverviewPage() {
     (platformAvailable.length > 0 ? platformAvailable : platformRows).map((m) => m.provider),
   );
 
-  const llmConnections = (connections.data?.connections ?? []).filter((c) => c.kind === "llm");
+  // The API already drops them when BYOK is off (D-043-03); the flag is checked too.
+  const llmConnections = byokAllowed
+    ? (connections.data?.connections ?? []).filter((c) => c.kind === "llm")
+    : [];
   const activeConnections = llmConnections.filter((c) => c.status === "active");
 
   async function addProvider() {
@@ -277,11 +298,7 @@ export function ModelsOverviewPage() {
               <Button variant="primary" size="sm" onClick={() => setProviderOpen(true)}>
                 <IconPlus size={13} /> Add provider
               </Button>
-            ) : (
-              <span className="text-xs text-muted">
-                Your own providers (BYOK) are disabled by your platform provider.
-              </span>
-            )
+            ) : undefined
           }
         />
         <CardBody>
@@ -370,7 +387,7 @@ export function ModelsOverviewPage() {
           }
         />
         {models.loading ? (
-          <TableSkeleton rows={6} cols={7} />
+          <TableSkeleton rows={6} cols={8} />
         ) : models.error ? (
           <ErrorState error={models.error} onRetry={models.refetch} context="GET /api/models" />
         ) : allModels.length === 0 ? (
@@ -398,37 +415,64 @@ export function ModelsOverviewPage() {
                 <Th>Context</Th>
                 <Th>Input (credits / M)</Th>
                 <Th>Output (credits / M)</Th>
-                <Th>Cache hit (credits / M)</Th>
+                <Th>Cache read (credits / M)</Th>
+                <Th>Cache write (credits / M)</Th>
                 <Th>Status</Th>
               </tr>
             </thead>
             <tbody>
               {visibleModels.map((model) => {
                 const retired = isRetired(model.status);
+                const rowKey = `${model.provider}-${model.model_name}`;
+                const label = model.display_name || model.model_name;
+                // Spec 049 (D-049-05): time-of-day / context-tier schedule.
+                const schedule = priceScheduleOf(model);
+                const open = schedules.isOpen(rowKey);
                 return (
-                  <tr
-                    key={`${model.provider}-${model.model_name}`}
-                    className={`hover:bg-surface-alt/50 ${retired ? "opacity-60" : ""}`}
-                  >
-                    <Td>
-                      <p className="text-sm font-medium">{model.display_name || model.model_name}</p>
-                      <p className="font-mono text-[11px] text-muted">{model.model_name}</p>
-                    </Td>
-                    <Td className="text-xs">{providerLabel(model.provider)}</Td>
-                    <Td className="text-xs">{fmtContext(model.context_tokens)}</Td>
-                    <Td className="text-xs">{creditsNumber(model.input_price_credits_per_m)}</Td>
-                    <Td className="text-xs">{creditsNumber(model.output_price_credits_per_m)}</Td>
-                    <Td className="text-xs">{creditsNumber(model.cache_read_price_credits_per_m)}</Td>
-                    <Td>
-                      {retired ? (
-                        <span title="Its provider no longer offers this model, so it can't be used.">
-                          <Badge tone="neutral">Retired</Badge>
-                        </span>
-                      ) : (
-                        <Badge tone="success">Available</Badge>
-                      )}
-                    </Td>
-                  </tr>
+                  <Fragment key={rowKey}>
+                    <tr className={`hover:bg-surface-alt/50 ${retired ? "opacity-60" : ""}`}>
+                      <Td>
+                        <p className="text-sm font-medium">{label}</p>
+                        <p className="font-mono text-[11px] text-muted">{model.model_name}</p>
+                        {schedule ? (
+                          <PriceScheduleToggle
+                            schedule={schedule}
+                            modelLabel={label}
+                            open={open}
+                            controls={schedules.detailId(rowKey)}
+                            onToggle={() => schedules.toggle(rowKey)}
+                          />
+                        ) : null}
+                      </Td>
+                      <Td className="text-xs">{providerLabel(model.provider)}</Td>
+                      <Td className="text-xs">{fmtContext(model.context_tokens)}</Td>
+                      <Td className="text-xs">{creditsNumber(model.input_price_credits_per_m)}</Td>
+                      <Td className="text-xs">{creditsNumber(model.output_price_credits_per_m)}</Td>
+                      <Td className="text-xs">{creditsNumber(model.cache_read_price_credits_per_m)}</Td>
+                      <Td className="text-xs">
+                        {creditsNumber(model.cache_write_price_credits_per_m ?? null)}
+                      </Td>
+                      <Td>
+                        {retired ? (
+                          <span title="Its provider no longer offers this model, so it can't be used.">
+                            <Badge tone="neutral">Retired</Badge>
+                          </span>
+                        ) : (
+                          <Badge tone="success">Available</Badge>
+                        )}
+                      </Td>
+                    </tr>
+                    {schedule ? (
+                      <PriceScheduleRow
+                        id={schedules.detailId(rowKey)}
+                        colSpan={8}
+                        schedule={schedule}
+                        modelLabel={label}
+                        open={open}
+                        muted={retired}
+                      />
+                    ) : null}
+                  </Fragment>
                 );
               })}
             </tbody>

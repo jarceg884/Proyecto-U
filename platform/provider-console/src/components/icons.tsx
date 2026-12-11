@@ -19,6 +19,8 @@ import {
   Bot,
   Check,
   ChevronDown,
+  ChevronRight,
+  Clock,
   Copy,
   Cpu,
   CreditCard,
@@ -62,6 +64,8 @@ export const IconAudit = (p: IconProps) => <ScrollText {...opts(p)} />;
 export const IconBranding = (p: IconProps) => <Palette {...opts(p)} />;
 export const IconBell = (p: IconProps) => <Bell {...opts(p)} />;
 export const IconChevronDown = (p: IconProps) => <ChevronDown {...opts(p)} />;
+export const IconChevronRight = (p: IconProps) => <ChevronRight {...opts(p)} />;
+export const IconClock = (p: IconProps) => <Clock {...opts(p)} />;
 export const IconMenu = (p: IconProps) => <Menu {...opts(p)} />;
 export const IconClose = (p: IconProps) => <X {...opts(p)} />;
 export const IconCheck = (p: IconProps) => <Check {...opts(p)} />;

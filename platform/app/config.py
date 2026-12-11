@@ -136,6 +136,8 @@ class Settings(BaseSettings):
         "https://raw.githubusercontent.com/BerriAI/litellm/main/"
         "model_prices_and_context_window.json"
     )
+    # Spec 049 (D-049-03): models.dev, the catalog Hermes Agent prices with.
+    price_source_models_dev_url: str = "https://models.dev/api.json"
     # Spec 048 (D-048-06): ONLY the input of the one-time bootstrap
     # (python -m app.models.platform_bootstrap) that registers the MaaS of an
     # existing install as a Model Provider. From then on the endpoint and key

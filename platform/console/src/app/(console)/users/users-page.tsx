@@ -15,6 +15,7 @@
  */
 import { useState } from "react";
 import { useApi } from "@/hooks/use-api";
+import { SeatsNotice } from "@/components/plan-card";
 import { api, ApiError } from "@/lib/api-client";
 import type { DepartmentsList, DirectoryList, DirectoryUser, WhoAmI } from "@/lib/types";
 import {
@@ -265,6 +266,8 @@ export function UsersPage() {
 
   return (
     <div className="space-y-6">
+      {/* Spec 050 (D-050-04): a seats plan caps the users. */}
+      <SeatsNotice />
       <Card>
         <CardHeader
           title="Users & roles"

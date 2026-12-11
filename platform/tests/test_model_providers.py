@@ -556,11 +556,13 @@ def test_d048_06_adopts_central_row_and_keeps_published_price(
         row = _row(legacy)
         assert str(row["provider_id"]) == body["id"]
         assert row["upstream_model_id"] == legacy
-        # Published Huawei price ($1.078 / $3.774 per M) and a route priced by
-        # the served cost map (cache-hit pricing included): no own price.
+        # Published Huawei price ($1.078 / $3.774 per M). Spec 049 (D-049-04/05):
+        # the route carries the published price itself, cache read included
+        # (and the time-of-day block when the model has periods).
         assert float(row["input"]) == pytest.approx(107.8)
         params = litellm_fake.models[legacy]["litellm_params"]
-        assert "input_cost_per_token" not in params
+        assert params["input_cost_per_token"] == pytest.approx(1.078e-6)
+        assert params["cache_read_input_token_cost"] == pytest.approx(0.27e-6)
         # Unpublished id, no default prices → "No price" (never invented).
         new_row = _row(lab.model("new"))
         assert new_row["input"] is None and new_row["output"] is None

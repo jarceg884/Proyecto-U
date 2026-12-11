@@ -383,7 +383,58 @@ export interface TestConnectionResult {
   error?: string;
 }
 
-export interface AccessModelRow {
+/* Spec 049 (D-049-04/05): cache write and the time-of-day / context-tier
+ * schedule of a model, as the organization sees them — every rate in AI
+ * Credits per million tokens with the tenant margin applied (the credits
+ * middleware turns the provider's `*_cents_per_m` into `*_credits_per_m`).
+ * Never USD, never consumed tokens. */
+
+/** A period of the schedule, in the vendor's time zone. */
+export interface PriceSchedulePeriod {
+  key: string;
+  label: string;
+  /** "08:00" */
+  start: string;
+  /** "21:00" — exclusive; may wrap past midnight. */
+  end: string;
+  off_peak: boolean;
+}
+
+/** One rate of the schedule (AI Credits per 1M tokens). */
+export interface PriceScheduleRate {
+  /** Period key; null = all day. */
+  period: string | null;
+  /** Context tier: min < input tokens <= max (null = no bound). */
+  min_tokens: number | null;
+  max_tokens: number | null;
+  input_credits_per_m: number | null;
+  output_credits_per_m: number | null;
+  cache_read_credits_per_m: number | null;
+  cache_write_credits_per_m: number | null;
+}
+
+/** How the vendor prices a model by time of day and/or request size. */
+export interface PriceSchedule {
+  source: string;
+  /** IANA zone, e.g. "Asia/Shanghai". */
+  timezone: string;
+  /** e.g. "Beijing Time (GMT+8)". */
+  timezone_label: string;
+  /** e.g. 480. */
+  utc_offset_minutes: number;
+  periods: PriceSchedulePeriod[];
+  rates: PriceScheduleRate[];
+}
+
+/** Spec 049 fields of a model row (GET /api/models, GET /api/models/access).
+ *  Optional on purpose: an API older than spec 049 omits them, and a missing
+ *  field means the same as null. */
+export interface ModelPricingExtras {
+  cache_write_price_credits_per_m?: number | null;
+  price_schedule?: PriceSchedule | null;
+}
+
+export interface AccessModelRow extends ModelPricingExtras {
   model_name: string;
   display_name: string;
   provider: string;

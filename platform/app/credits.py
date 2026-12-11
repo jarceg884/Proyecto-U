@@ -46,8 +46,13 @@ _CENTS = "_cents"
 
 
 def rate() -> Decimal:
-    """Credits per USD of billed spend (platform setting, > 0)."""
-    return Decimal(str(get_settings().ai_credits_per_usd))
+    """Credits per USD of billed spend (> 0). Spec 050 (D-050-02): the
+    equivalence the provider set for the period in course
+    (``ops.credit_rates``); without one, ``TRUST_AI_CREDITS_PER_USD``."""
+    from . import economy
+
+    in_force = economy.rate_in_force()
+    return in_force if in_force is not None else Decimal(str(get_settings().ai_credits_per_usd))
 
 
 def _as_decimal(value: Any) -> Decimal | None:

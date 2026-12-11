@@ -1,9 +1,10 @@
 /**
  * Spec 047 (D-047-09): the platform's AI Credits rate as the provider reads
- * it. Organizations only ever see credits; the provider sees both units. The
- * rate is an operator setting (TRUST_AI_CREDITS_PER_USD) — not editable here,
- * because changing it re-expresses every organization's figures.
+ * it. Organizations only ever see credits; the provider sees both units.
+ * Spec 050 (D-050-02): the provider sets the equivalence in Plans & pricing;
+ * a change applies from the next billing period.
  */
+import Link from "next/link";
 import type { AiCreditsRate } from "@/lib/types";
 
 const NUMBER = new Intl.NumberFormat("en-US", { maximumFractionDigits: 4 });
@@ -29,9 +30,12 @@ export function AiCreditsCard({ rate }: { rate: AiCreditsRate | undefined }) {
         <p className="text-sm font-semibold text-foreground">{rate.unit}</p>
         <p className="mt-1 text-xs leading-relaxed text-muted">
           Organizations see budgets and usage only in AI Credits, computed on the billed amount
-          (your margin included); this console shows every amount in USD and AI Credits. Change the
-          rate with <code className="font-mono">TRUST_AI_CREDITS_PER_USD</code>; it re-expresses every
-          organization&apos;s figures.
+          (your margin included); this console shows every amount in USD and AI Credits. Set the
+          equivalence in{" "}
+          <Link href="/plans" className="text-accent hover:underline">
+            Plans &amp; pricing
+          </Link>
+          ; a change applies from the next billing period.
         </p>
       </div>
       <dl className="flex shrink-0 gap-6">

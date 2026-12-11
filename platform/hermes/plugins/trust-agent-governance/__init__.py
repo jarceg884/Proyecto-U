@@ -422,3 +422,12 @@ def register(ctx) -> None:
         capability_enforcement.register(ctx)
     except ImportError:
         pass
+
+    # 7) Spec 050 (D-050-06): /credits — the user's AI Credits usage as
+    #    percentages (resets + pace). Hermes owns /usage (session tokens).
+    try:
+        from . import usage
+
+        usage.register(ctx)
+    except ImportError:
+        pass

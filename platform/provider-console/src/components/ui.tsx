@@ -14,6 +14,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { createPortal } from "react-dom";
 import { IconAlert, IconCheck, IconClose, IconCopy } from "./icons";
 
 // --- Button ------------------------------------------------------------------
@@ -400,7 +401,11 @@ export function Dialog({
   }, [open]);
 
   if (!open) return null;
-  return (
+  // Rendered in <body> (spec 050 QA): inside the page an ancestor became the
+  // containing block of `position: fixed` (an animated transform/filter), so
+  // the backdrop covered only the main column and a wide dialog (the
+  // provider's models table) slid under the sidebar.
+  const panel = (
     <div
       className="ta-dialog-backdrop fixed inset-0 z-50 flex items-center justify-center bg-foreground/35 p-4"
       onMouseDown={(e) => {
@@ -442,6 +447,8 @@ export function Dialog({
       </div>
     </div>
   );
+  // Dialogs open only after an interaction (never in the server render).
+  return typeof document === "undefined" ? panel : createPortal(panel, document.body);
 }
 
 // --- Confirm (destructivo) -----------------------------------------------------------

@@ -214,7 +214,8 @@ def test_ac048_11c_each_provider_priced_by_its_vendor(client, engine, lab,
     by_name = {m["model_name"]: m for m in detail["models"]}
     assert by_name[gpt]["price_source"] == "litellm"
     assert by_name[mx]["price_source"] is None
-    assert {s["source"] for s in detail["price_sources"]} == {"huawei", "litellm"}
+    assert {s["source"] for s in detail["price_sources"]} == {
+        "huawei", "models_dev", "litellm"}
 
     # DeepSeek: its vendor's entry (deepseek/<id>); the route carries the
     # price itself (the served cost map keys it under DeepSeek, not openai/).

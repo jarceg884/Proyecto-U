@@ -268,6 +268,7 @@ def env(idp, litellm_fake):
     # source tests opt in with their own fetcher.
     os.environ["TRUST_PRICE_SOURCE_HUAWEI_URL"] = ""
     os.environ["TRUST_PRICE_SOURCE_LITELLM_URL"] = ""
+    os.environ["TRUST_PRICE_SOURCE_MODELS_DEV_URL"] = ""
     # Spec 023 (download bundle): the API packages the plugin from this tree
     # (in the container the Dockerfile copies it to /opt/trust-agent/...).
     os.environ["TRUST_HERMES_PLUGIN_DIR"] = os.path.join(
@@ -424,6 +425,14 @@ def _seed(issuer_a: str) -> None:
             f"(gen_random_uuid(), '{TENANT_B}', "
             "(SELECT id FROM catalog.model_catalog WHERE model_name = 'glm-5.2'), "
             "'org', NULL, NULL, 'central', 'approved')"
+        )
+        # Spec 050 (D-050-01): BYOK is off unless the provider enables it per
+        # client. The BYOK suites (032/036/043/048) exercise that machinery, so
+        # the provider enabled it for both seed tenants; test_economy checks
+        # the default with a client that has no policy row.
+        cur.execute(
+            "INSERT INTO ops.tenant_byok_policy (tenant_id, byok_allowed, set_by) VALUES "
+            f"('{TENANT_A}', true, 'seed'), ('{TENANT_B}', true, 'seed')"
         )
 
 

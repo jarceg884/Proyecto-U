@@ -28,6 +28,8 @@ import { centsToCredits, credits, usd, usdToCredits, usagePct } from "@/lib/form
 import { LocalDateTime } from "@/components/local-time";
 import { DualAmount } from "@/components/dual-amount";
 import { TenantUsage } from "./tenant-usage";
+import { SubscriptionCard } from "./subscription-card";
+import type { LoadError, TenantSubscriptionResponse } from "@/lib/economy-types";
 import {
   Badge,
   Button,
@@ -49,9 +51,14 @@ export function TenantDetail({
   creditsPerUsd,
   usage,
   usageError,
+  subscription,
+  subscriptionError,
   adminUrl,
 }: {
   tenant: TenantListItem;
+  /** Spec 050: the client's plan + the billing preview of the month. */
+  subscription: TenantSubscriptionResponse | null;
+  subscriptionError: LoadError | null;
   /** Spec 047: platform rate, to show what the organization sees. */
   creditsPerUsd: number | null;
   /** Spec 048: this month's consumption per model (provider-only view). */
@@ -376,6 +383,14 @@ export function TenantDetail({
             </div>
           </CardBody>
         </Card>
+
+        {/* Plan y facturación (spec 050): suscripción, margen y mes */}
+        <SubscriptionCard
+          slug={tenant.slug}
+          initial={subscription}
+          initialError={subscriptionError}
+          className="lg:col-span-3"
+        />
 
         {/* Uso por modelo (spec 048): tokens + USD + AI Credits, solo el proveedor */}
         <TenantUsage
