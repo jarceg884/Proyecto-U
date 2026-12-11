@@ -31,6 +31,7 @@ def list_models(conn: Connection = Depends(get_tx)):
             "SELECT model_name, display_name, provider, context_tokens, "
             "max_output_tokens, input_price_cents_per_m, "
             "output_price_cents_per_m, cache_read_price_cents_per_m, "
+            "cache_write_price_cents_per_m, price_schedule, "
             "status, source FROM catalog.model_catalog "
             "ORDER BY source DESC, model_name"
         )
@@ -44,9 +45,14 @@ def list_models(conn: Connection = Depends(get_tx)):
     for r in rows:
         item = dict(r)
         for key in ("input_price_cents_per_m", "output_price_cents_per_m",
-                    "cache_read_price_cents_per_m"):
+                    "cache_read_price_cents_per_m",
+                    "cache_write_price_cents_per_m"):
             item[key] = spend_service.billed_catalog_price(
                 item.get(key), item.get("source"), margin_bps)
+        # Spec 049 (D-049-05): the time-of-day / tier schedule, every rate
+        # with the same margin (the credits middleware converts *_cents_*).
+        item["price_schedule"] = spend_service.billed_schedule(
+            item.get("price_schedule"), item.get("source"), margin_bps)
         models.append(item)
     return {"models": models}
 

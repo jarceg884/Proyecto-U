@@ -41,7 +41,7 @@ def _operator(request: Request) -> dict:
 
 class CreateBody(BaseModel):
     name: str
-    base_url: str
+    base_url: str | None = None  # spec 049: the preset's URL when omitted
     api_key: str
     display_name: str | None = None
     preset: str | None = None
@@ -58,8 +58,9 @@ class UpdateBody(BaseModel):
 
 
 class TestBody(BaseModel):
-    base_url: str
+    base_url: str | None = None
     api_key: str
+    preset: str | None = None  # spec 049: the probe speaks its protocol
 
 
 class StatusBody(BaseModel):
@@ -111,10 +112,11 @@ def test_unsaved_connection(
     body: TestBody,
     principal: Principal = Depends(get_provider_principal),
 ):
-    """REAL GET {base_url}/models for an endpoint + key that are NOT saved
-    yet (the console tests before saving). Never echoes the key."""
+    """REAL model list request for an endpoint + key that are NOT saved
+    yet (the console tests before saving), in the preset's protocol (spec
+    049: OpenAI bearer or Anthropic x-api-key). Never echoes the key."""
     _require_manage(principal)
-    return providers.test_new_connection(body.base_url, body.api_key)
+    return providers.test_new_connection(body.base_url, body.api_key, body.preset)
 
 
 @router.post("/prices/refresh")
@@ -124,7 +126,7 @@ def refresh_published_prices(
     engine: Engine = Depends(get_engine),
 ):
     """D-048-11 "Refresh prices": fetch now the prices the vendors publish
-    (Huawei MaaS billing page, LiteLLM price catalog). A change re-prices
+    (Huawei MaaS billing page, models.dev, LiteLLM price catalog). A change re-prices
     the catalog and the gateway. Declared before /{provider_id}/refresh."""
     _require_manage(principal)
     return providers.refresh_prices(

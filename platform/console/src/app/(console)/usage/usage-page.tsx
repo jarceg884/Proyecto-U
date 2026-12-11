@@ -55,6 +55,7 @@ import {
   useToast,
 } from "@/components/ui";
 import { IconDownload, IconRefresh } from "@/components/icons";
+import { LimitsPanel } from "./limits-panel";
 
 type PeriodKind = "today" | "7d" | "30d" | "custom";
 
@@ -242,6 +243,8 @@ export function UsagePage() {
 
   return (
     <div className="space-y-6">
+      {/* Spec 050 (D-050-06): limits as percentages, Claude-style. */}
+      <LimitsPanel />
       <Card>
         <CardHeader
           title="Usage by user"

@@ -2,7 +2,8 @@
 
 /**
  * Shell del Provider Console (spec 014 REQ-PC-011): sidebar + topbar.
- * Navegación mínima del operador: Tenants / Provision New Client.
+ * Navegación del operador: Tenants / Provision New Client / Model Providers /
+ * Plans & pricing / Billing (spec 050) / Security.
  */
 import Link from "next/link";
 import { usePathname } from "next/navigation";
@@ -13,6 +14,9 @@ const NAV_ITEMS = [
   { href: "/tenants", label: "Tenants" },
   { href: "/tenants/new", label: "Provision New Client" },
   { href: "/providers", label: "Model Providers" },
+  // Spec 050: the AI Credits economy — equivalence, plans, billing.
+  { href: "/plans", label: "Plans & pricing" },
+  { href: "/billing", label: "Billing" },
   { href: "/security", label: "Security" },
 ] as const;
 

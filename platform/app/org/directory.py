@@ -202,6 +202,11 @@ def update_user(
     if status == "disabled" and user["status"] != "disabled":
         _disable_core(conn, principal, user)
     elif status == "active" and user["status"] != "active":
+        if user["status"] == "disabled":
+            # Spec 050 (D-050-04): re-enabling a user takes a seat again.
+            from .. import economy
+
+            economy.assert_seat_available(conn, principal.tenant_id)
         conn.execute(
             text(
                 "UPDATE users SET status = 'active', updated_at = now() "

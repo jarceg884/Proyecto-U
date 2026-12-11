@@ -142,14 +142,111 @@ export interface ModelProviderItem {
 export interface ModelProviderListResponse {
   providers: ModelProviderItem[];
   ai_credits: AiCreditsRate;
-  /** Spec 048 (D-048-11): where the published prices come from. */
+  /** Spec 048 (D-048-11) → 049 (D-049-03): where the published prices come from. */
   price_sources: PriceSourceStatus[];
+  /** Spec 049 (D-049-01/02): the provider catalog of the Add-provider dialog.
+   * Optional on purpose: an API older than spec 049 does not send it. */
+  presets?: ProviderPreset[];
+  /** Spec 049: the Hermes Agent registry export behind `presets` (absent on an older API). */
+  hermes_catalog?: HermesCatalog | null;
 }
 
-/** Spec 048 (D-048-11): a native price source — what the vendors publish,
- * fetched automatically (Huawei MaaS billing page, LiteLLM price catalog). */
+/* ============================================================================
+ * Spec 049 — every Hermes Agent provider, cache prices and time-of-day pricing.
+ * ========================================================================== */
+
+/** A published price source, in order of precedence (D-049-03). */
+export type PublishedPriceSource = "huawei" | "models_dev" | "litellm";
+
+/** How the Add-provider picker groups a preset (D-049-02). */
+export type ProviderPresetGroup =
+  | "platform"
+  | "openai"
+  | "anthropic"
+  | "self_hosted"
+  | "cloud"
+  | "sign_in";
+
+/** Spec 049 (D-049-01/02): one entry of the provider catalog — every provider
+ * of Hermes Agent's registry plus Huawei Cloud MaaS. */
+export interface ProviderPreset {
+  /** Sent as `preset` on create / test. */
+  id: string;
+  label: string;
+  description: string;
+  group: ProviderPresetGroup;
+  protocol: "openai" | "anthropic" | null;
+  /** "" = the operator must type it. */
+  base_url: string;
+  base_url_editable: boolean;
+  /** Where Test connection lists models. */
+  models_url: string;
+  /** Vendor sign-up / docs ("" when unknown). */
+  docs_url: string;
+  /** Slug for provider.name. */
+  suggested_name: string;
+  /** Can be registered as a platform provider. */
+  available: boolean;
+  unavailable_reason: string | null;
+  /** In Hermes Agent's registry. */
+  hermes: boolean;
+  hermes_id: string | null;
+  /** In order of precedence. */
+  price_sources: PublishedPriceSource[];
+  /** The vendor publishes time-of-day prices. */
+  time_of_day_pricing: boolean;
+}
+
+/** Spec 049: the export of Hermes Agent's provider registry the catalog comes from. */
+export interface HermesCatalog {
+  hermes_commit: string;
+  generated_at: string;
+  providers: number;
+}
+
+/** Spec 049 (D-049-05): a period of a time-of-day schedule, in the vendor's time zone. */
+export interface PriceSchedulePeriod {
+  key: string;
+  label: string;
+  /** "08:00" */
+  start: string;
+  /** "21:00" — exclusive; may wrap past midnight. */
+  end: string;
+  off_peak: boolean;
+}
+
+/** Spec 049 (D-049-05): one rate of a schedule (US cents per million tokens). */
+export interface PriceScheduleRate {
+  /** Period key; null = all day. */
+  period: string | null;
+  /** Context tier: min < input tokens <= max (null = no tier). */
+  min_tokens: number | null;
+  max_tokens: number | null;
+  input_cents_per_m: number;
+  output_cents_per_m: number;
+  cache_read_cents_per_m: number | null;
+  cache_write_cents_per_m: number | null;
+}
+
+/** Spec 049 (D-049-05): how a vendor prices a model by time of day and context tier. */
+export interface PriceSchedule {
+  /** "huawei" */
+  source: string;
+  /** IANA, "Asia/Shanghai". */
+  timezone: string;
+  /** "Beijing Time (GMT+8)" */
+  timezone_label: string;
+  /** 480 */
+  utc_offset_minutes: number;
+  periods: PriceSchedulePeriod[];
+  rates: PriceScheduleRate[];
+}
+
+/** Spec 048 (D-048-11) → 049 (D-049-03): a native price source — what the
+ * vendors publish, fetched automatically (Huawei MaaS billing page,
+ * models.dev, LiteLLM price catalog). */
 export interface PriceSourceStatus {
-  source: "huawei" | "litellm";
+  source: PublishedPriceSource;
   label: string;
   url: string | null;
   enabled: boolean;
@@ -188,17 +285,25 @@ export interface PriceRefreshResult {
   cost_map_reloaded?: boolean;
 }
 
-/** Where a catalog price came from (D-048-11). */
-export type PriceSource = "huawei" | "litellm" | "default" | "catalog";
+/** Where a catalog price came from (D-048-11; models.dev since spec 049, D-049-03). */
+export type PriceSource = "huawei" | "models_dev" | "litellm" | "default" | "catalog";
 
 export interface ModelProviderModel {
   model_name: string;
   upstream_model_id: string;
   display_name: string | null;
   status: string;
+  /** Flat prices; with a `price_schedule` they hold the standard (peak) rate (D-049-05). */
   input_price_cents_per_m: number | null;
   output_price_cents_per_m: number | null;
+  /** Cache hit (D-049-04). */
   cache_read_price_cents_per_m: number | null;
+  /** Spec 049 (D-049-04): cache creation (e.g. Anthropic). Optional: an API
+   * older than spec 049 omits it (= null). */
+  cache_write_price_cents_per_m?: number | null;
+  /** Spec 049 (D-049-05): time-of-day / context-tier prices; null = flat
+   * prices. Optional: an API older than spec 049 omits it (= null). */
+  price_schedule?: PriceSchedule | null;
   context_tokens: number | null;
   last_seen_at: string | null;
   routed: boolean;

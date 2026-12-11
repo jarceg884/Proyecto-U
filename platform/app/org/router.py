@@ -70,6 +70,10 @@ def invite_user(
         conn, principal, email=body.email,
         department_id=department_id, role_key=body.role_key,
     )
+    # Spec 050 (D-050-04): a seats plan caps the organization's users.
+    from .. import economy
+
+    economy.assert_seat_available(conn, principal.tenant_id)
     # D-ORG-02: audit + enqueue ride the request transaction atomically
     # (shared connection — the audit chain lock forbids a second tx here).
     return invite.enqueue_invite(

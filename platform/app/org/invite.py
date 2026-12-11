@@ -157,6 +157,12 @@ def handle_invite(conn: Connection, job: dict) -> dict:
     ).mappings().first()
 
     if existing is None:
+        # Spec 050 (D-050-04): the route checks seats when the invite is
+        # sent; the job checks again when the user is really created (two
+        # invites sent at once cannot exceed the plan).
+        from .. import economy
+
+        economy.assert_seat_available(conn, str(job["tenant_id"]))
         kc_user_uuid, one_time_password = _keycloak() \
             .ensure_user_with_one_time_password(
                 realm,

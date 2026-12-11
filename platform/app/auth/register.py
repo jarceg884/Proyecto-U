@@ -95,6 +95,11 @@ def register_user(
             raise conflict(
                 "A user with that email already exists in this organization."
             )
+        # Spec 050 (D-050-04): a seats plan caps the users — checked before
+        # the Keycloak identity exists, and again with the insert below.
+        from .. import economy
+
+        economy.assert_seat_available(conn, tenant_id, for_admin=False)
         realm = tenant["slug"]
 
     # Keycloak identity FIRST (compensable: no DB row can reference a
@@ -133,6 +138,7 @@ def register_user(
         department_id = ensure_default_department(
             conn, tenant_id=tenant_id, actor_role="user",
         )
+        economy.assert_seat_available(conn, tenant_id, for_admin=False)
         row = conn.execute(
             text(
                 "INSERT INTO users (id, tenant_id, department_id, email, "
@@ -192,8 +198,12 @@ def auto_provision_brokered(
     Returns the new user row id. Caller has already checked the
     ``allow_self_registration`` policy.
     """
+    from .. import economy
     from ..org.departments import ensure_default_department
 
+    # Spec 050 (D-050-04): no free seat -> the first login is refused with
+    # the reason (409 seats_exhausted), nothing is created.
+    economy.assert_seat_available(conn, tenant_id, for_admin=False)
     department_id = ensure_default_department(conn, tenant_id=tenant_id, actor_role="user")
     row = conn.execute(
         text(

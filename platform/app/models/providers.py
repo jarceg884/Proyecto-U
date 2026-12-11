@@ -24,6 +24,7 @@ never invents nor retires on a failed fetch.
 """
 from __future__ import annotations
 
+import json
 import re
 import time
 from datetime import datetime
@@ -44,14 +45,15 @@ from ..errors import (
     validation_failed,
 )
 from ..provider import audit as provider_audit
-from . import huawei_pricing, price_catalog
-from .discovery import fetch_upstream_models, models_url
+from . import huawei_pricing, price_catalog, provider_catalog
 from .litellm import LiteLLMClient, get_litellm
 
 # The name prefixes a model when two providers publish the same id (D-048-02),
 # so it is a slug: lowercase letters, digits and dashes.
 NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$")
-PRESETS = ("huawei-maas", "openai", "deepseek", "openai-compatible")
+# Spec 049 (D-049-01/02): every registrable preset of the provider catalog
+# (Hermes Agent's registry + Huawei Cloud MaaS).
+PRESETS = tuple(provider_catalog.available_ids())
 
 LEGACY_ENABLEMENT_GONE = (
     "Per-organization enablement was replaced by spec 048: a provider's "
@@ -172,18 +174,34 @@ def _validate_base_url(base_url: str | None) -> str:
     url = (base_url or "").strip().rstrip("/")
     if not url.startswith(("http://", "https://")) or len(url) < 10:
         raise validation_failed(
-            "Base URL must be an http(s) OpenAI-compatible endpoint."
+            "Base URL must be an http(s) endpoint of the provider's API."
         )
     return url
 
 
 def _validate_preset(preset: str | None) -> str | None:
     value = (preset or "").strip() or None
-    if value is not None and value not in PRESETS:
+    if value is None:
+        return None
+    entry = provider_catalog.preset(value)
+    if entry is None:
+        raise validation_failed(f"Unknown provider preset: {value!r}.")
+    if not entry["available"]:
         raise validation_failed(
-            f"Unknown preset: {value!r} (expected one of {', '.join(PRESETS)})."
+            f"{entry['label']} cannot be registered as a platform provider: "
+            f"{entry['unavailable_reason']}"
         )
     return value
+
+
+def _base_url_for(base_url: str | None, preset: str | None) -> str:
+    """The URL typed by the operator, else the preset's published one."""
+    if (base_url or "").strip():
+        return _validate_base_url(base_url)
+    entry = provider_catalog.preset(preset)
+    if entry and entry["base_url"]:
+        return _validate_base_url(entry["base_url"])
+    raise validation_failed("Base URL is required for this provider.")
 
 
 def _validate_prices(input_cents, output_cents) -> tuple:
@@ -203,25 +221,63 @@ def _validate_prices(input_cents, output_cents) -> tuple:
     return cin, cout
 
 
-def route_base(base_url: str) -> str:
-    """The ``api_base`` of a gateway route: the same ``/v1`` convention as
-    ``discovery.models_url`` (a bare host gets ``/v1``)."""
-    base = (base_url or "").rstrip("/")
-    return base if base.endswith("/v1") else f"{base}/v1"
+def route_base(base_url: str, preset: str | None = None) -> str:
+    """The ``api_base`` of a gateway route (spec 049): the preset's protocol
+    decides — OpenAI-compatible bases keep their version path (a bare host
+    gets ``/v1``), Anthropic-compatible ones end in ``/v1/messages``."""
+    return provider_catalog.route_api_base(base_url, preset)
+
+
+def _parse_model_ids(payload: Any) -> list[str]:
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, list):
+        raise ValueError("no data list")
+    return sorted({str(m["id"]) for m in data if isinstance(m, dict) and m.get("id")})
+
+
+def fetch_provider_models(base_url: str, api_key: str,
+                          preset: str | None = None) -> list[str]:
+    """REAL model list of a provider in its own protocol (spec 049): OpenAI
+    ``GET {base}/models`` with a bearer, Anthropic ``GET /v1/models`` with
+    ``x-api-key``. Any failure is a 503: the catalog never invents models."""
+    url = provider_catalog.models_list_url(base_url, preset)
+    try:
+        resp = httpx.get(url, headers=provider_catalog.auth_headers(api_key, preset),
+                         timeout=20.0)
+    except httpx.HTTPError as exc:
+        raise service_unavailable(
+            _scrub(f"Upstream {url} unreachable: {exc}", api_key)
+        ) from exc
+    if resp.status_code in (401, 403):
+        raise service_unavailable(
+            f"Upstream rejected the API key ({resp.status_code}) — rotate the "
+            "provider's key."
+        )
+    if resp.status_code != 200:
+        raise service_unavailable(
+            _scrub(f"Upstream {url} error {resp.status_code}: {resp.text[:200]}",
+                   api_key)
+        )
+    try:
+        return _parse_model_ids(resp.json())
+    except ValueError as exc:
+        raise service_unavailable(
+            f"Upstream {url} did not return a model list."
+        ) from exc
 
 
 # ----------------------------------------------------------- upstream probe
 
 
-def probe_upstream(base_url: str, api_key: str) -> dict:
-    """REAL ``GET {base_url}/models`` with a timer. Never raises on upstream
-    errors: returns ``{ok: false, error}`` so the console shows the reason.
-    The key is sent as a bearer and never appears in the result."""
-    url = models_url(base_url)
+def probe_upstream(base_url: str, api_key: str, preset: str | None = None) -> dict:
+    """REAL model list request with a timer, in the preset's protocol (spec
+    049). Never raises on upstream errors: returns ``{ok: false, error}`` so
+    the console shows the reason. The key never appears in the result."""
+    url = provider_catalog.models_list_url(base_url, preset)
     started = time.monotonic()
     try:
         resp = httpx.get(
-            url, headers={"Authorization": f"Bearer {api_key}"}, timeout=20.0
+            url, headers=provider_catalog.auth_headers(api_key, preset), timeout=20.0
         )
     except httpx.HTTPError as exc:
         return {
@@ -245,50 +301,69 @@ def probe_upstream(base_url: str, api_key: str) -> dict:
             "latency_ms": latency,
         }
     try:
-        ids = sorted({
-            str(m["id"]) for m in resp.json().get("data", []) if m.get("id")
-        })
+        ids = _parse_model_ids(resp.json())
     except (ValueError, KeyError, TypeError, AttributeError):
         return {
             "ok": False,
-            "error": "The endpoint did not return an OpenAI-compatible model list.",
+            "error": "The endpoint did not return a model list.",
             "latency_ms": latency,
         }
     return {"ok": True, "models": ids, "count": len(ids), "latency_ms": latency}
 
 
-def test_new_connection(base_url: str, api_key: str) -> dict:
+def test_new_connection(base_url: str | None, api_key: str,
+                        preset: str | None = None) -> dict:
     """Probe an UNSAVED endpoint + key (the console tests before saving)."""
     if not api_key or not api_key.strip():
         raise validation_failed("API key is required.")
-    return probe_upstream(_validate_base_url(base_url), api_key.strip())
+    preset = _validate_preset(preset)
+    return probe_upstream(_base_url_for(base_url, preset), api_key.strip(), preset)
 
 
 def test_provider_connection(engine: Engine, provider_id: str) -> dict:
     """Probe a saved provider with its stored key (decrypted per use)."""
     with engine.begin() as conn:
         row = _provider_row(conn, provider_id, with_key=True)
-    return probe_upstream(row["base_url"], _decrypt_key(row))
+    return probe_upstream(row["base_url"], _decrypt_key(row), row["preset"])
 
 
 # ------------------------------------------------------------------ pricing
 
 
+def _flat_gateway(cin: float | None, cout: float | None,
+                  cache_read: float | None = None,
+                  cache_write: float | None = None) -> dict:
+    rates = {}
+    for field, cents in (("input_cost_per_token", cin),
+                         ("output_cost_per_token", cout),
+                         ("cache_read_input_token_cost", cache_read),
+                         ("cache_creation_input_token_cost", cache_write)):
+        value = _usd_per_token(cents)
+        if value is not None:
+            rates[field] = value
+    return {"rates": rates, "tiered_pricing": None, "off_peak_pricing": None}
+
+
 def _resolve_price(upstream_id: str, model_name: str, provider: dict,
                    current: dict | None) -> dict:
-    """D-048-03/11 — the price the provider's vendor PUBLISHES (Huawei MaaS
-    billing page for MaaS, LiteLLM's price catalog for OpenAI / DeepSeek /
-    OpenAI models behind a compatible endpoint; fetched automatically) → the
-    provider's default prices → the price the row already had → unknown. ``route_pricing`` = the gateway route must carry the price
-    itself (it cannot rely on the served cost map)."""
+    """D-048-03/11 + D-049-03 — the price the provider's vendor PUBLISHES
+    (Huawei MaaS billing page; models.dev then LiteLLM's catalog for every
+    other vendor; fetched automatically) → the provider's default prices →
+    the price the row already had → unknown. Cache read/write, context tiers
+    and time-of-day periods travel along (D-049-04/05). ``route_pricing`` =
+    the gateway route carries the price itself (it cannot rely on the served
+    cost map)."""
     published = huawei_pricing.published_price(upstream_id, provider.get("preset"))
     if published is not None:
         return {
             "input": published["input"],
             "output": published["output"],
             "cache_read": published["cache_read"],
+            "cache_write": published["cache_write"],
             "context": published["context"],
             "source": published["source"],
+            "schedule": published["schedule"],
+            "gateway": published["gateway"],
             "route_pricing": not (
                 published["cost_map_openai"] and model_name == upstream_id
             ),
@@ -297,18 +372,27 @@ def _resolve_price(upstream_id: str, model_name: str, provider: dict,
     cout = _num(provider.get("output_price_cents_per_m"))
     if cin is not None and cout is not None:
         return {"input": cin, "output": cout, "cache_read": None,
-                "context": None, "source": "default", "route_pricing": True}
+                "cache_write": None, "context": None, "source": "default",
+                "schedule": None, "gateway": _flat_gateway(cin, cout),
+                "route_pricing": True}
     if current is not None and current.get("input_price_cents_per_m") is not None:
+        values = {
+            key: _num(current.get(f"{key}_price_cents_per_m"))
+            for key in ("input", "output", "cache_read", "cache_write")
+        }
         return {
-            "input": _num(current["input_price_cents_per_m"]),
-            "output": _num(current.get("output_price_cents_per_m")),
-            "cache_read": _num(current.get("cache_read_price_cents_per_m")),
+            **values,
             "context": None,
             "source": "catalog",
+            "schedule": current.get("price_schedule"),
+            "gateway": _flat_gateway(values["input"], values["output"],
+                                     values["cache_read"], values["cache_write"]),
             "route_pricing": True,
         }
     return {"input": None, "output": None, "cache_read": None,
-            "context": None, "source": None, "route_pricing": False}
+            "cache_write": None, "context": None, "source": None,
+            "schedule": None, "gateway": _flat_gateway(None, None),
+            "route_pricing": False}
 
 
 def _usd_per_token(cents_per_m: float | None) -> float | None:
@@ -327,6 +411,7 @@ def _provider_models(conn: Connection, provider_id: str) -> list[dict]:
                 "SELECT id, model_name, upstream_model_id, status, "
                 "gateway_model_id, input_price_cents_per_m, "
                 "output_price_cents_per_m, cache_read_price_cents_per_m, "
+                "cache_write_price_cents_per_m, price_schedule, "
                 "context_tokens FROM catalog.model_catalog "
                 "WHERE source = 'central' AND provider_id = CAST(:pid AS uuid) "
                 "ORDER BY model_name"
@@ -346,7 +431,8 @@ def _claim_name(conn: Connection, provider: dict, upstream_id: str) -> tuple:
             text(
                 "SELECT id, model_name, provider_id, status, gateway_model_id, "
                 "input_price_cents_per_m, output_price_cents_per_m, "
-                "cache_read_price_cents_per_m, context_tokens "
+                "cache_read_price_cents_per_m, cache_write_price_cents_per_m, "
+                "price_schedule, context_tokens "
                 "FROM catalog.model_catalog "
                 "WHERE source = 'central' AND model_name = :name"
             ),
@@ -373,6 +459,8 @@ def _write_model(conn: Connection, provider: dict, *, row_id: str | None,
         "cin": price["input"],
         "cout": price["output"],
         "cache": price["cache_read"],
+        "cache_w": price.get("cache_write"),
+        "sched": json.dumps(price["schedule"]) if price.get("schedule") else None,
         "ctx": price["context"],
         "psrc": price["source"],
     }
@@ -382,9 +470,11 @@ def _write_model(conn: Connection, provider: dict, *, row_id: str | None,
                 "INSERT INTO catalog.model_catalog "
                 "  (model_name, display_name, provider, input_price_cents_per_m, "
                 "   output_price_cents_per_m, cache_read_price_cents_per_m, "
+                "   cache_write_price_cents_per_m, price_schedule, "
                 "   context_tokens, status, source, provider_id, "
                 "   upstream_model_id, last_seen_at, price_source) "
-                "VALUES (:name, :upstream, :label, :cin, :cout, :cache, :ctx, "
+                "VALUES (:name, :upstream, :label, :cin, :cout, :cache, :cache_w, "
+                "        CAST(:sched AS jsonb), :ctx, "
                 "        'available', 'central', CAST(:pid AS uuid), :upstream, "
                 "        now(), :psrc) RETURNING id"
             ),
@@ -397,6 +487,8 @@ def _write_model(conn: Connection, provider: dict, *, row_id: str | None,
             "  provider = :label, input_price_cents_per_m = :cin, "
             "  output_price_cents_per_m = :cout, "
             "  cache_read_price_cents_per_m = :cache, "
+            "  cache_write_price_cents_per_m = :cache_w, "
+            "  price_schedule = CAST(:sched AS jsonb), "
             "  context_tokens = COALESCE(context_tokens, :ctx), "
             "  price_source = :psrc, "
             "  last_seen_at = now(), updated_at = now() "
@@ -405,6 +497,17 @@ def _write_model(conn: Connection, provider: dict, *, row_id: str | None,
         {**params, "id": row_id},
     )
     return row_id
+
+
+def _canonical(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return value
+    return json.dumps(value, sort_keys=True)
 
 
 def _reconcile_catalog(conn: Connection, provider: dict,
@@ -436,6 +539,10 @@ def _reconcile_catalog(conn: Connection, provider: dict,
                 or _num(current.get("output_price_cents_per_m")) != price["output"]
                 or _num(current.get("cache_read_price_cents_per_m"))
                 != price["cache_read"]
+                or _num(current.get("cache_write_price_cents_per_m"))
+                != price.get("cache_write")
+                or _canonical(current.get("price_schedule"))
+                != _canonical(price.get("schedule"))
             )
         )
         if repriced:
@@ -502,17 +609,25 @@ def _sync_routes(engine: Engine, litellm: LiteLLMClient, provider: dict,
                 and not (model.get("repriced") and model["price"]["route_pricing"])):
             continue
         price = model["price"]
+        # D-049-04/05: a route that carries its price carries all of it —
+        # cache read/write, context tiers and the time-of-day block.
+        gateway = price.get("gateway") or {}
+        rates = (gateway.get("rates") or {}) if price["route_pricing"] else {}
         new = litellm.add_model(
             model_name=model["model_name"],
-            upstream_model=f"openai/{model['upstream_model_id']}",
-            api_base=route_base(provider["base_url"]),
+            upstream_model=provider_catalog.route_model(
+                model["upstream_model_id"], provider.get("preset")),
+            api_base=route_base(provider["base_url"], provider.get("preset")),
             api_key=api_key,
-            input_cost_per_token=(
-                _usd_per_token(price["input"]) if price["route_pricing"] else None
-            ),
-            output_cost_per_token=(
-                _usd_per_token(price["output"]) if price["route_pricing"] else None
-            ),
+            input_cost_per_token=rates.get("input_cost_per_token"),
+            output_cost_per_token=rates.get("output_cost_per_token"),
+            cache_read_input_token_cost=rates.get("cache_read_input_token_cost"),
+            cache_creation_input_token_cost=rates.get(
+                "cache_creation_input_token_cost"),
+            tiered_pricing=(gateway.get("tiered_pricing")
+                            if price["route_pricing"] else None),
+            off_peak_pricing=(gateway.get("off_peak_pricing")
+                              if price["route_pricing"] else None),
         )
         new_id = str(new.get("model_id") or "")
         if not new_id:
@@ -578,7 +693,8 @@ def sync_provider(
         "trigger": trigger,
     }
     try:
-        listed = fetch_upstream_models(provider["base_url"], api_key)
+        listed = fetch_provider_models(provider["base_url"], api_key,
+                                       provider.get("preset"))
         gateway_ids = {route["model_id"] for route in litellm.db_models()}
     except Exception as exc:  # noqa: BLE001 - recorded, nothing changes
         error = _scrub(_error_text(exc), api_key)[:500]
@@ -805,8 +921,8 @@ def create_provider(
     name = _validate_name(name)
     if not api_key or not api_key.strip():
         raise validation_failed("API key is required.")
-    base_url = _validate_base_url(base_url)
     preset = _validate_preset(preset)
+    base_url = _base_url_for(base_url, preset)
     cin, cout = _validate_prices(input_price_cents_per_m, output_price_cents_per_m)
     secret, dek, nonce, key_id = _encrypt_key(api_key)
     display = (display_name or "").strip() or None
@@ -890,7 +1006,8 @@ def update_provider(
 
     connection_changed = "base_url" in updates or new_key is not None
     if connection_changed:
-        probe = probe_upstream(base_url, new_key or _decrypt_key(current))
+        probe = probe_upstream(base_url, new_key or _decrypt_key(current),
+                               current["preset"])
         if not probe["ok"]:
             raise validation_failed(
                 f"The new connection does not work, nothing was saved: "
@@ -1062,6 +1179,9 @@ def list_providers(engine: Engine, migrator_engine: Engine) -> dict:
         ],
         "ai_credits": credits.equivalences(),
         "price_sources": price_catalog.status(engine),
+        # Spec 049 (D-049-01/02): the catalog the console adds providers from.
+        "presets": provider_catalog.presets(),
+        "hermes_catalog": provider_catalog.hermes_meta(),
     }
 
 
@@ -1077,6 +1197,7 @@ def get_provider(engine: Engine, migrator_engine: Engine,
                 "SELECT mc.model_name, mc.upstream_model_id, mc.display_name, "
                 "mc.status, mc.input_price_cents_per_m, "
                 "mc.output_price_cents_per_m, mc.cache_read_price_cents_per_m, "
+                "mc.cache_write_price_cents_per_m, mc.price_schedule, "
                 "mc.context_tokens, mc.last_seen_at, mc.price_source, "
                 "(mc.gateway_model_id IS NOT NULL) AS routed, "
                 "(SELECT count(DISTINCT ma.tenant_id) FROM model_access ma "
@@ -1100,6 +1221,9 @@ def get_provider(engine: Engine, migrator_engine: Engine,
                 "output_price_cents_per_m": _num(m["output_price_cents_per_m"]),
                 "cache_read_price_cents_per_m": _num(
                     m["cache_read_price_cents_per_m"]),
+                "cache_write_price_cents_per_m": _num(
+                    m["cache_write_price_cents_per_m"]),
+                "price_schedule": m["price_schedule"],
                 "context_tokens": m["context_tokens"],
                 "last_seen_at": _iso(m["last_seen_at"]),
                 "routed": bool(m["routed"]),
@@ -1142,12 +1266,12 @@ def legacy_enablement_gone() -> None:
 
 def list_byok_policy(migrator_engine: Engine) -> list[dict]:
     """All tenants with their BYOK flag (cross-tenant migrator read).
-    Tenants without a policy row default to byok_allowed=true."""
+    Spec 050 (D-050-01): tenants without a policy row have BYOK off."""
     with migrator_engine.connect() as conn:
         rows = conn.execute(
             text(
                 "SELECT t.id, t.slug, t.name, t.status, "
-                "COALESCE(p.byok_allowed, true) AS byok_allowed, "
+                "COALESCE(p.byok_allowed, false) AS byok_allowed, "
                 "p.set_at, p.set_by "
                 "FROM tenants t "
                 "LEFT JOIN ops.tenant_byok_policy p ON p.tenant_id = t.id "
@@ -1218,12 +1342,13 @@ def set_byok_policy(
 
 def tenant_byok_allowed(conn: Connection, tenant_id: str) -> bool:
     """Read the BYOK policy for a tenant on a tenant-scoped connection.
-    No row = default true (backwards-compatible, D-043-07)."""
+    Spec 050 (D-050-01): organizations do not bring their own models — no
+    row = false; only the provider re-enables it per client."""
     row = conn.execute(
         text(
             "SELECT COALESCE("
             "  (SELECT byok_allowed FROM ops.tenant_byok_policy "
-            "   WHERE tenant_id = CAST(:tid AS uuid)), true)"
+            "   WHERE tenant_id = CAST(:tid AS uuid)), false)"
         ),
         {"tid": tenant_id},
     ).scalar()

@@ -197,6 +197,10 @@ class LiteLLMClient:
         api_key: str,
         input_cost_per_token: float | None = None,
         output_cost_per_token: float | None = None,
+        cache_read_input_token_cost: float | None = None,
+        cache_creation_input_token_cost: float | None = None,
+        tiered_pricing: list[dict[str, Any]] | None = None,
+        off_peak_pricing: dict[str, Any] | None = None,
     ) -> dict:
         """POST /model/new — register a BYOK model in the gateway.
 
@@ -219,15 +223,25 @@ class LiteLLMClient:
         # (spend=0 observed live) — the docs' recommended per-deployment
         # override lives in litellm_params; model_info keeps the metadata
         # passthrough (visible in /model/info). Both are sent.
-        if input_cost_per_token is not None:
-            body["litellm_params"]["input_cost_per_token"] = input_cost_per_token
-        if output_cost_per_token is not None:
-            body["litellm_params"]["output_cost_per_token"] = output_cost_per_token
+        # Spec 049 (D-049-04/05): cache read/write rates, context tiers and
+        # the time-of-day block travel with the route. ``off_peak_pricing`` is
+        # deployment-scoped model_info (LiteLLM keeps it off the shared cost
+        # entry); verified live 2026-12-10: a Period-2 MaaS call was billed at
+        # the off-peak rates.
+        pricing = {
+            "input_cost_per_token": input_cost_per_token,
+            "output_cost_per_token": output_cost_per_token,
+            "cache_read_input_token_cost": cache_read_input_token_cost,
+            "cache_creation_input_token_cost": cache_creation_input_token_cost,
+            "tiered_pricing": tiered_pricing,
+        }
         model_info: dict[str, Any] = {}
-        if input_cost_per_token is not None:
-            model_info["input_cost_per_token"] = input_cost_per_token
-        if output_cost_per_token is not None:
-            model_info["output_cost_per_token"] = output_cost_per_token
+        for field, value in pricing.items():
+            if value is not None:
+                body["litellm_params"][field] = value
+                model_info[field] = value
+        if off_peak_pricing:
+            model_info["off_peak_pricing"] = off_peak_pricing
         if model_info:
             body["model_info"] = model_info
         resp = self._request("POST", "/model/new", json=body)

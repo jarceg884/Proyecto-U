@@ -19,8 +19,15 @@
  * La aprobación de modelos ES policy de gobernanza (spec 018, D-018-02): el
  * bloque "Governance policy" muestra el floor approved_models_only y el
  * allowed_models vigente.
+ * Spec 050 (D-050-01): BYOK está apagado salvo que el proveedor lo active
+ * para la organización; sin `byok_allowed: true` del API (también mientras
+ * carga) la tarjeta no menciona BYOK en ningún texto (D-043-03, AC-043-03).
+ * Spec 049: cache read y cache write (D-049-04) y el desglose por franja
+ * horaria / tramo de contexto de `price_schedule` (D-049-05), en AI Credits,
+ * con la hora local y la franja vigente calculadas solo en el navegador
+ * (price-schedule.tsx).
  */
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import { useApi } from "@/hooks/use-api";
 import { api, ApiError } from "@/lib/api-client";
 import type {
@@ -52,6 +59,12 @@ import {
   useToast,
 } from "@/components/ui";
 import { IconModels, IconPlus, IconRefresh } from "@/components/icons";
+import {
+  PriceScheduleRow,
+  PriceScheduleToggle,
+  priceScheduleOf,
+  useExpandedRows,
+} from "./price-schedule";
 
 // --- Helpers compartidos con models-overview.tsx -----------------------------
 
@@ -108,7 +121,7 @@ function capitalize(value: string | null | undefined): string {
 
 // --- Componentes ---------------------------------------------------------------
 
-function ApprovalBadges({ row }: { row: AccessModelRow }) {
+function ApprovalBadges({ row, byokAllowed }: { row: AccessModelRow; byokAllowed: boolean }) {
   if (row.approvals.length === 0) {
     return <span className="text-xs text-faint">Not approved</span>;
   }
@@ -120,7 +133,7 @@ function ApprovalBadges({ row }: { row: AccessModelRow }) {
           tone={a.level === "org" ? "success" : a.level === "dept" ? "info" : "neutral"}
         >
           {a.level}
-          {a.mode === "byok" ? " · BYOK" : ""}
+          {byokAllowed && a.mode === "byok" ? " · BYOK" : ""}
         </Badge>
       ))}
     </div>
@@ -148,7 +161,13 @@ function formatTokens(n: number | null | undefined): string {
 /** Governance policy block (spec 018, D-018-02): the approval matrix is
  *  part of the governance policy — show the invariable floor and the live
  *  org-level allowed_models with the deny-overrides intersection. */
-function GovernancePolicyBlock({ policy }: { policy: ModelAccessPolicy }) {
+function GovernancePolicyBlock({
+  policy,
+  byokAllowed,
+}: {
+  policy: ModelAccessPolicy;
+  byokAllowed: boolean;
+}) {
   const restricted = policy.allowed_models != null && policy.allowed_models.length > 0;
   return (
     <div className="mb-4 rounded-lg border border-border bg-surface-alt/40 p-4">
@@ -164,8 +183,10 @@ function GovernancePolicyBlock({ policy }: { policy: ModelAccessPolicy }) {
         Model approvals are part of the governance policy. The effective set for a
         user is the intersection across levels — organization ∩ department ∩ user —
         further narrowed by <span className="font-mono">allowed_models</span>{" "}
-        (deny-overrides: a denial at any level wins). BYOK models additionally
-        require their connection to be allowed and active.
+        (deny-overrides: a denial at any level wins).
+        {byokAllowed
+          ? " BYOK models additionally require their connection to be allowed and active."
+          : null}
       </p>
       <p className="mt-2 text-xs">
         <span className="font-medium">allowed_models (org):</span>{" "}
@@ -190,6 +211,7 @@ function ModelGroupTable({
   subtitle,
   badge,
   rows,
+  byokAllowed = false,
   onApprove,
   onRevoke,
 }: {
@@ -197,9 +219,13 @@ function ModelGroupTable({
   subtitle?: string;
   badge?: React.ReactNode;
   rows: AccessModelRow[];
+  /** Spec 050: BYOK wording only when the organization has BYOK. */
+  byokAllowed?: boolean;
   onApprove: (m: AccessModelRow) => void;
   onRevoke: (m: AccessModelRow) => void;
 }) {
+  // Spec 049: filas con el desglose de precios abierto (ids únicos por tabla).
+  const schedules = useExpandedRows();
   return (
     <section className="mb-6 last:mb-0">
       <div className="mb-2 flex flex-wrap items-center gap-2">
@@ -215,7 +241,8 @@ function ModelGroupTable({
             <Th>Context</Th>
             <Th>Input (credits / M)</Th>
             <Th>Output (credits / M)</Th>
-            <Th>Cache hit (credits / M)</Th>
+            <Th>Cache read (credits / M)</Th>
+            <Th>Cache write (credits / M)</Th>
             <Th>Approvals</Th>
             <Th className="w-44" />
           </tr>
@@ -223,54 +250,76 @@ function ModelGroupTable({
         <tbody>
           {rows.map((m) => {
             const retired = isRetired(m.catalog_status);
+            // Spec 049 (D-049-05): time-of-day / context-tier schedule.
+            const schedule = priceScheduleOf(m);
+            const open = schedules.isOpen(m.model_name);
             return (
-              <tr
-                key={m.model_name}
-                className={`hover:bg-surface-alt/50 ${retired ? "opacity-60" : ""}`}
-              >
-                <Td>
-                  <div className="flex items-center gap-2">
-                    <div>
-                      <p className="font-medium">{m.display_name}</p>
-                      <p className="font-mono text-[11px] text-muted">{m.model_name}</p>
+              <Fragment key={m.model_name}>
+                <tr className={`hover:bg-surface-alt/50 ${retired ? "opacity-60" : ""}`}>
+                  <Td>
+                    <div className="flex items-center gap-2">
+                      <div>
+                        <p className="font-medium">{m.display_name}</p>
+                        <p className="font-mono text-[11px] text-muted">{m.model_name}</p>
+                      </div>
+                      {retired ? <RetiredBadge /> : null}
                     </div>
-                    {retired ? <RetiredBadge /> : null}
-                  </div>
-                </Td>
-                <Td className="text-xs text-muted">{providerLabel(m.provider)}</Td>
-                <Td className="text-xs">
-                  <span title={m.max_output_tokens != null ? `Max output: ${formatTokens(m.max_output_tokens)} tokens` : "Max output not documented"}>
-                    {formatTokens(m.context_tokens)}
-                  </span>
-                </Td>
-                <Td className="text-xs">{creditsNumber(m.input_price_credits_per_m)}</Td>
-                <Td className="text-xs">{creditsNumber(m.output_price_credits_per_m)}</Td>
-                <Td className="text-xs">{creditsNumber(m.cache_read_price_credits_per_m)}</Td>
-                <Td>
-                  <ApprovalBadges row={m} />
-                </Td>
-                <Td>
-                  <div className="flex justify-end gap-1.5">
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      disabled={retired}
-                      title={retired ? "Retired models can't be approved." : undefined}
-                      onClick={() => onApprove(m)}
-                    >
-                      Approve
-                    </Button>
-                    <Button
-                      variant="danger"
-                      size="sm"
-                      disabled={!m.approvals.some((a) => a.level === "org")}
-                      onClick={() => onRevoke(m)}
-                    >
-                      Revoke
-                    </Button>
-                  </div>
-                </Td>
-              </tr>
+                    {schedule ? (
+                      <PriceScheduleToggle
+                        schedule={schedule}
+                        modelLabel={m.display_name || m.model_name}
+                        open={open}
+                        controls={schedules.detailId(m.model_name)}
+                        onToggle={() => schedules.toggle(m.model_name)}
+                      />
+                    ) : null}
+                  </Td>
+                  <Td className="text-xs text-muted">{providerLabel(m.provider)}</Td>
+                  <Td className="text-xs">
+                    <span title={m.max_output_tokens != null ? `Max output: ${formatTokens(m.max_output_tokens)} tokens` : "Max output not documented"}>
+                      {formatTokens(m.context_tokens)}
+                    </span>
+                  </Td>
+                  <Td className="text-xs">{creditsNumber(m.input_price_credits_per_m)}</Td>
+                  <Td className="text-xs">{creditsNumber(m.output_price_credits_per_m)}</Td>
+                  <Td className="text-xs">{creditsNumber(m.cache_read_price_credits_per_m)}</Td>
+                  <Td className="text-xs">{creditsNumber(m.cache_write_price_credits_per_m ?? null)}</Td>
+                  <Td>
+                    <ApprovalBadges row={m} byokAllowed={byokAllowed} />
+                  </Td>
+                  <Td>
+                    <div className="flex justify-end gap-1.5">
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={retired}
+                        title={retired ? "Retired models can't be approved." : undefined}
+                        onClick={() => onApprove(m)}
+                      >
+                        Approve
+                      </Button>
+                      <Button
+                        variant="danger"
+                        size="sm"
+                        disabled={!m.approvals.some((a) => a.level === "org")}
+                        onClick={() => onRevoke(m)}
+                      >
+                        Revoke
+                      </Button>
+                    </div>
+                  </Td>
+                </tr>
+                {schedule ? (
+                  <PriceScheduleRow
+                    id={schedules.detailId(m.model_name)}
+                    colSpan={9}
+                    schedule={schedule}
+                    modelLabel={m.display_name || m.model_name}
+                    open={open}
+                    muted={retired}
+                  />
+                ) : null}
+              </Fragment>
             );
           })}
         </tbody>
@@ -298,14 +347,16 @@ export function ModelsPage() {
   const [refreshing, setRefreshing] = useState<string | null>(null);
   // Spec 043: test connection for BYOK connections.
   const [byokTestBusy, setByokTestBusy] = useState<string | null>(null);
-  const [byokTestResults, setByokTestResults] = useState<Record<string, TestConnectionResult>>({});
+  const [, setByokTestResults] = useState<Record<string, TestConnectionResult>>({});
 
   // La tarjeta del catálogo (models-overview) avisa al añadir o refrescar
   // una conexión: los modelos nuevos aparecen aquí para aprobarlos.
   useModelsChanged(overview.refetch);
 
   const departments = budgets.data?.departments ?? [];
-  const byokAllowed = overview.data?.byok_allowed ?? true;
+  // Spec 050 (D-050-01): BYOK is off unless the API says otherwise — also
+  // while loading, so a BYOK-off organization never sees a BYOK mention.
+  const byokAllowed = overview.data?.byok_allowed === true;
 
   // Disponibles primero; los retirados solo con "Show retired", al final y
   // en gris (spec 048).
@@ -345,7 +396,7 @@ export function ModelsPage() {
     { name: string; status: string | null; rows: AccessModelRow[] }
   >();
   for (const m of models) {
-    if (m.source !== "byok" || !m.connection_id) continue;
+    if (!byokAllowed || m.source !== "byok" || !m.connection_id) continue;
     let group = byokGroups.get(m.connection_id);
     if (!group) {
       group = { name: m.connection_name ?? m.connection_id, status: m.connection_status, rows: [] };
@@ -521,7 +572,7 @@ export function ModelsPage() {
         />
       ) : (
         <CardBody>
-          <GovernancePolicyBlock policy={overview.data!.policy} />
+          <GovernancePolicyBlock policy={overview.data!.policy} byokAllowed={byokAllowed} />
           {models.length === 0 ? (
             <EmptyState
               icon={<IconModels size={18} />}
@@ -535,6 +586,7 @@ export function ModelsPage() {
               subtitle={[...platformLabels, "Synced automatically every hour"].join(" · ")}
               badge={<Badge tone="success">Included in your plan</Badge>}
               rows={centralModels}
+              byokAllowed={byokAllowed}
               onApprove={openApprove}
               onRevoke={setRevokeFor}
             />
@@ -553,6 +605,7 @@ export function ModelsPage() {
                 </div>
               }
               rows={group.rows}
+              byokAllowed={byokAllowed}
               onApprove={openApprove}
               onRevoke={setRevokeFor}
             />
@@ -593,6 +646,7 @@ export function ModelsPage() {
                 </div>
               }
               rows={group.rows}
+              byokAllowed={byokAllowed}
               onApprove={openApprove}
               onRevoke={setRevokeFor}
             />

@@ -12,6 +12,7 @@ import {
   IconAudit,
   IconBranding,
   IconBudgets,
+  IconClock,
   IconCredentials,
   IconDepartments,
   IconDevices,
@@ -49,6 +50,8 @@ export const NAV_ITEMS: NavItem[] = [
     icon: IconPulse,
     anyAdminOnly: true,
   },
+  // Spec 050 (D-050-06): every user's own usage, as percentages.
+  { href: "/my-usage", label: "My usage", icon: IconClock },
   { href: "/models", label: "Models", icon: IconModels },
   { href: "/policies", label: "Policies", icon: IconPolicies },
   { href: "/agents", label: "Agents", icon: IconAgents },

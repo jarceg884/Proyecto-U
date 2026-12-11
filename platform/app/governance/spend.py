@@ -13,7 +13,7 @@ Two phases per worker cycle:
    user+scope+window).
 """
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 
 from sqlalchemy import text
@@ -23,6 +23,7 @@ from ..audit import service as audit
 from ..db import tenant_tx
 from ..models import access as model_access
 from . import budgets, notifications as inbox
+from . import budgets as _budgets_mod  # enforce_tenant shadows `budgets`
 from .budgets import _budget_row, _spent_in_window, period_window
 
 # Milli-centavo (D-GOV-17, spec 005 / migración 0029): ledger y counters en
@@ -78,6 +79,23 @@ def billed_catalog_price(
         return None
     mode = "byok" if source == "byok" else "central"
     return _apply_margin(Decimal(str(price_cents_per_m)), mode, margin_bps)
+
+
+def billed_schedule(schedule: dict | None, source: str | None,
+                    margin_bps: int) -> dict | None:
+    """Spec 049 (D-049-05): a ``price_schedule`` as the organization pays
+    it — every ``*_cents_per_m`` rate with the same margin as the flat
+    prices (D-047-07); periods, tiers and timezone unchanged."""
+    if not isinstance(schedule, dict) or not schedule.get("rates"):
+        return None
+    rates = []
+    for rate in schedule["rates"]:
+        row = dict(rate)
+        for key, value in rate.items():
+            if key.endswith("_cents_per_m"):
+                row[key] = billed_catalog_price(value, source, margin_bps)
+        rates.append(row)
+    return {**schedule, "rates": rates}
 
 
 def _bump_counters(
@@ -279,6 +297,25 @@ def enforce_tenant(engine: Engine, litellm, tenant_id: str) -> dict:
             }.items()
         }
 
+        # Spec 050 (D-050-04): a seats plan includes credits per user and
+        # month — a user who used them up is cut off until the reset.
+        from .. import economy
+
+        allowance = economy.seat_allowance_cents(conn, tenant_id)
+        plan_spent: dict[str, Decimal] = {}
+        if allowance is not None:
+            m_start, m_end = period_window("monthly", _budgets_mod.today())
+            plan_spent = {
+                str(r["user_id"]): Decimal(str(r["s"])) for r in conn.execute(
+                    text(
+                        "SELECT user_id, sum(cost_billed_cents) AS s FROM spend_ledger "
+                        "WHERE user_id IS NOT NULL AND occurred_at >= :s "
+                        "AND occurred_at < :e GROUP BY user_id"
+                    ),
+                    {"s": m_start, "e": m_end + timedelta(days=1)},
+                ).mappings()
+            }
+
         keys = conn.execute(
             text(
                 "SELECT k.id, k.user_id, k.litellm_key_hash, k.status, "
@@ -316,6 +353,8 @@ def enforce_tenant(engine: Engine, litellm, tenant_id: str) -> dict:
                 level, entity = "dept", dept
             elif user_cutoff.get(uid):
                 level, entity = "user", uid
+            elif allowance is not None and plan_spent.get(uid, Decimal(0)) >= allowance:
+                level, entity = "plan", uid
             else:
                 level, entity = None, None
 

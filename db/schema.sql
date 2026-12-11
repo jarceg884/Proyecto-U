@@ -2050,3 +2050,69 @@ GRANT SELECT, INSERT, UPDATE ON TABLE catalog.price_sources TO trust_app;
 ALTER TABLE catalog.model_catalog ADD COLUMN IF NOT EXISTS price_source text;
 ALTER TABLE catalog.model_catalog ADD CONSTRAINT model_catalog_price_source_check
   CHECK (price_source IN ('huawei', 'litellm', 'default', 'catalog'));
+
+-- §27 Spec 049: Hermes Agent providers, cache write and time-of-day prices
+-- (migración 0052). models.dev se suma a las fuentes de precios publicados;
+-- price_schedule guarda periodos/tramos del fabricante (centavos USD por M).
+ALTER TABLE catalog.model_catalog
+  ADD COLUMN IF NOT EXISTS cache_write_price_cents_per_m numeric(12,3)
+  CHECK (cache_write_price_cents_per_m >= 0);
+ALTER TABLE catalog.model_catalog ADD COLUMN IF NOT EXISTS price_schedule jsonb;
+ALTER TABLE catalog.price_sources DROP CONSTRAINT IF EXISTS price_sources_source_check;
+ALTER TABLE catalog.price_sources ADD CONSTRAINT price_sources_source_check
+  CHECK (source IN ('huawei', 'models_dev', 'litellm'));
+ALTER TABLE catalog.model_catalog DROP CONSTRAINT IF EXISTS model_catalog_price_source_check;
+ALTER TABLE catalog.model_catalog ADD CONSTRAINT model_catalog_price_source_check
+  CHECK (price_source IN ('huawei', 'models_dev', 'litellm', 'default', 'catalog'));
+
+-- §28 Spec 050: AI Credits economy — equivalence, plans, subscriptions
+-- (migración 0053). Montos en centavos USD; créditos enteros en los planes.
+-- BYOK: toda organización queda sin BYOK (fila false); sin fila = false.
+CREATE TABLE IF NOT EXISTS ops.credit_rates (
+  id              uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  credits_per_usd numeric(12,4) NOT NULL CHECK (credits_per_usd > 0),
+  effective_from  date NOT NULL UNIQUE,
+  created_at      timestamptz NOT NULL DEFAULT now(),
+  created_by      text
+);
+CREATE TABLE IF NOT EXISTS ops.plans (
+  id                          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  name                        text NOT NULL UNIQUE CHECK (length(btrim(name)) BETWEEN 1 AND 80),
+  description                 text NOT NULL DEFAULT '',
+  modality                    text NOT NULL CHECK (modality IN ('seats', 'platform')),
+  status                      text NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'archived')),
+  seat_price_cents            bigint CHECK (seat_price_cents >= 0),
+  credits_per_seat            bigint CHECK (credits_per_seat > 0),
+  min_seats                   integer NOT NULL DEFAULT 1 CHECK (min_seats >= 0),
+  max_seats                   integer CHECK (max_seats IS NULL OR max_seats >= min_seats),
+  platform_fee_cents          bigint CHECK (platform_fee_cents >= 0),
+  credit_price_cents_per_1000 bigint CHECK (credit_price_cents_per_1000 >= 0),
+  created_at                  timestamptz NOT NULL DEFAULT now(),
+  updated_at                  timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT plans_modality_fields_check CHECK (
+    (modality = 'seats' AND seat_price_cents IS NOT NULL AND credits_per_seat IS NOT NULL) OR
+    (modality = 'platform' AND platform_fee_cents IS NOT NULL
+     AND credit_price_cents_per_1000 IS NOT NULL))
+);
+CREATE TABLE IF NOT EXISTS ops.tenant_subscriptions (
+  tenant_id  uuid PRIMARY KEY REFERENCES tenants(id) ON DELETE CASCADE,
+  plan_id    uuid NOT NULL REFERENCES ops.plans(id),
+  seats      integer CHECK (seats IS NULL OR seats >= 0),
+  status     text NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'canceled')),
+  started_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  updated_by text
+);
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE ops.credit_rates TO trust_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE ops.plans TO trust_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE ops.tenant_subscriptions TO trust_app;
+INSERT INTO catalog.audit_actions (action, description) VALUES
+  ('economy.rate_scheduled', 'AI Credits equivalence set or scheduled by a provider operator.'),
+  ('economy.rate_canceled', 'A scheduled AI Credits equivalence was canceled.'),
+  ('plan.created', 'Subscription plan created by a provider operator.'),
+  ('plan.updated', 'Subscription plan changed by a provider operator.'),
+  ('plan.archived', 'Subscription plan archived by a provider operator.'),
+  ('plan.deleted', 'Subscription plan without clients deleted by a provider operator.'),
+  ('subscription.set', 'Client subscription set or changed by a provider operator.'),
+  ('subscription.canceled', 'Client subscription canceled by a provider operator.')
+ON CONFLICT (action) DO NOTHING;

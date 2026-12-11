@@ -20,6 +20,9 @@ from .devices.heartbeat import router as device_heartbeat_router
 from .devices.router import router as devices_router
 from .download.router import admin_router as download_admin_router  # spec 023
 from .download.router import public_router as download_public_router  # spec 023
+from .economy_router import device_router as economy_device_router  # spec 050
+from .economy_router import org_router as economy_org_router  # spec 050
+from .economy_router import provider_router as economy_provider_router  # spec 050
 from .errors import ApiError, new_request_id, request_id_var
 from .governance.bundle import bundle_router, public_router as governance_public_router
 from .governance.router import router as governance_router
@@ -134,6 +137,10 @@ def create_app() -> FastAPI:
     app.include_router(org_router)
     app.include_router(download_public_router)  # spec 023: /download/{slug}
     app.include_router(download_admin_router)  # spec 023: /api/download-link
+    # Spec 050: AI Credits economy — plans, subscriptions, billing, usage %.
+    app.include_router(economy_provider_router)
+    app.include_router(economy_org_router)
+    app.include_router(economy_device_router)
 
     # Spec 025 (mandato Miller): seed idempotente del super-user del
     # proveedor al arranque. Fail-soft si la tabla aún no existe (imagen sin
